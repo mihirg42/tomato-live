@@ -1,0 +1,197 @@
+# Tomato Live — Architecture
+
+## 1. Scope and status
+
+Tomato Live targets a single-city food delivery backend processing 50,000 orders per day. Its critical invariants are one active assignment per order, rider capacity limits, payment-confirmed order acceptance and customer-level access control.
+
+The implementation is currently at Day 1: actor schema, authentication, evaluator provisioning, basic connectivity, error handling and local container configuration. The dispatch, order, payment, tracking and AI subsystems below are **proposed future design**, not claims of working functionality.
+
+## 2. System design
+
+A modular monolith is chosen to minimize deployment complexity under the competition deadline. The HTTP application contains cohesive modules; a separate worker will run asynchronous dispatch when implemented.
+
+```mermaid
+flowchart TD
+    Actor[Customer / Restaurant / Rider] -->|HTTP + JWT| API[FastAPI API]
+    Eval[Competition evaluator] -->|Guarded actor provisioning| API
+    API -->|Transactions via SQLAlchemy| PG[(PostgreSQL)]
+    API -->|Coordinates and heartbeats| RED[(Redis)]
+    Pay[Payment provider - planned] -.->|Signed webhook| API
+    API -.->|Durable dispatch intent| PG
+    PG -.->|Outbox relay - planned| Queue[Celery broker on Redis - planned]
+    Queue -.-> Worker[Celery worker - planned]
+    Worker -.->|Candidate search| RED
+    Worker -.->|Offers and assignment transactions| PG
+    RED -.->|Events| API
+    API -.->|SSE tracking| Actor
+    API -.->|Authorized tool calls| LLM[LLM provider - planned]
+```
+
+Solid paths exist in the Day 1 code; dashed paths describe planned extensions. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
+
+### Modules
+
+| Path | Responsibility |
+|---|---|
+| `app/api/` | HTTP routes and dependency-based authentication |
+| `app/core/` | Settings, JWT/password security, error envelope |
+| `app/db/` | Engine, session factory, declarative base, Redis client |
+| `app/models/` | Persistent SQLAlchemy mappings and constraints |
+| `app/schemas/` | Validated request/response models |
+| `app/services/` | Application-level orchestration, currently actor provisioning |
+| `alembic/` | Reproducible schema migrations |
+| `tests/` | Initial integration test suite |
+
+The synchronous database approach uses a reusable SQLAlchemy engine with a connection pool, session factory and independently scoped request sessions. Transactions are explicit at write boundaries. Repository abstractions can be introduced if needed, but are not required for the initial design.
+
+## 3. Data ownership
+
+| Storage | Current responsibility | Planned extension |
+|---|---|---|
+| PostgreSQL | User identity, roles, restaurants and rider capacity | Orders, payments, status history, dispatch offers, idempotency and transactional outbox |
+| Redis | Rider coordinates in GEO and last seen timestamps in a sorted set | Frequent rider pings, nearby searches, Celery broker and Pub/Sub tracking |
+| LLM provider | Not connected | Grounded support via authorized application tools |
+
+Redis data can be rebuilt from fresh rider updates where appropriate. Losing Redis must not permit double assignment or duplicate payment processing; those decisions will use PostgreSQL transactions and constraints.
+
+## 4. Initial database schema
+
+Migration `b945bf27176d` defines the current tables.
+
+```mermaid
+erDiagram
+    USERS ||--o| RESTAURANTS : has
+    USERS ||--o| RIDERS : has
+    USERS {
+        uuid id PK
+        varchar name
+        varchar email UK
+        varchar password_hash "nullable"
+        varchar role
+        timestamptz created_at
+    }
+    RESTAURANTS {
+        uuid user_id PK, FK
+        float latitude
+        float longitude
+    }
+    RIDERS {
+        uuid user_id PK, FK
+        int capacity
+        int active_order_count
+    }
+```
+
+- Users: roles constrained to customer, restaurant, rider and admin. Emails are unique. IDs use Python-generated UUIDs; creation timestamps default to database time.
+- Restaurant: one optional profile per user, with foreign key and latitude/longitude range checks.
+- Rider: one optional profile per user, with foreign key and constraints requiring positive capacity and `0 <= active_order_count <= capacity`.
+- Evaluator-created users have a nullable password hash and receive JWTs directly. They cannot log in with a password.
+
+Shared profile IDs simplify ownership checks. Database FK constraints guarantee that a parent user exists but do not independently enforce that a user's role matches the associated profile; actor provisioning currently maintains that rule in application logic.
+
+## 5. Authentication and authorization
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as FastAPI
+    participant D as PostgreSQL
+    C->>A: POST /api/auth/login
+    A->>D: Lookup email
+    D-->>A: User and password hash
+    A->>A: Verify Argon2 password
+    A-->>C: Signed HS256 JWT
+    C->>A: GET /api/auth/me + Bearer JWT
+    A->>A: Verify signature, issuer, expiration and required claims
+    A->>D: Load user by subject UUID
+    D-->>A: Current user and role
+    A-->>C: Public user attributes
+```
+
+JWT claims include subject, issuer, issued-at time and expiration; no role claim is trusted from the client. The current role is obtained from PostgreSQL for authorization. The signing secret is stored in environment configuration, never transmitted in the token. JWT payloads are encoded, not encrypted.
+
+Argon2 protects password storage. Unknown or passwordless users use dummy-hash verification before rejection to reduce account-enumeration timing differences. Missing/invalid credentials return 401; insufficient authorization returns 403 in relevant dependencies. Role and ownership helpers exist; order and rider business routes still need to use them when implemented.
+
+## 6. Evaluator flow — implemented
+
+```mermaid
+sequenceDiagram
+    participant E as Evaluator
+    participant A as API
+    participant P as PostgreSQL
+    participant R as Redis
+    E->>A: POST /api/eval/actors
+    A->>A: Verify feature flag and input
+    A->>P: Begin transaction, add users
+    A->>P: Flush parent users
+    A->>P: Add rider / restaurant profiles
+    A->>P: Flush profiles
+    A->>R: Pipeline GEOADD + ZADD per rider
+    R-->>A: Results
+    A->>P: Commit transaction
+    A-->>E: Actor IDs, JWTs, capacities
+```
+
+Staged flushing explicitly inserts parents before dependent profiles and fixes a foreign key insertion-order bug observed during development. A flush does not commit. If a database insertion fails, the whole transaction rolls back.
+
+Redis initialization occurs after the SQL inserts have been flushed, but before the durable database commit. GEO key `riders:geo` stores longitude and latitude; `riders:last_seen` is a separate timestamp-scored sorted set. Coordinate data and freshness distinguish a nearby rider from an online one. Initial evaluator coordinates are the requested point; individual rider movement ingestion is not yet implemented.
+
+The feature flag is false by default. Evaluator actors cannot be administrators, counts are bounded, and the endpoint is intentionally unauthenticated when enabled. For real production this requires stronger access controls or disabling the route. An initialization error rolls back PostgreSQL and triggers best-effort removal of this batch's Redis members. If the SQL commit fails, Redis compensation is also attempted. This is not atomic across both stores: process crashes, uncertain commits or failed compensation can leave inconsistent state. Future dispatch must validate PostgreSQL state and reconcile stale Redis members. Repeated evaluator calls are not deduplicated.
+
+## 7. Future order and dispatch design
+
+Proposed order state machine:
+
+```mermaid
+flowchart LR
+    PLACED -->|Payment confirmed| ACCEPTED
+    ACCEPTED --> READY
+    READY -->|Assigned rider| PICKED_UP
+    PICKED_UP --> DELIVERED
+```
+
+Cancellation policy and transition authorization will be finalized in the order module. Order assignment is distinct from order status: a READY order can be offered or assigned before pickup.
+
+### Planned dispatch lifecycle
+
+1. A restaurant marks a paid, accepted order READY.
+2. The order transition and durable dispatch intent are written in one PostgreSQL transaction (transactional outbox).
+3. A relay publishes the intent to Celery. Recovery scanning handles committed intents that have not been queued.
+4. Workers search Redis GEO for nearby riders and reject candidates with no location ping in the previous 60 seconds.
+5. Check capacity and existing assignment state against PostgreSQL. Create a persisted, expiring offer.
+6. Give the rider 30 seconds to accept. A scheduled check expires unanswered offers and attempts the next candidate rather than holding a worker idle.
+7. Acceptance executes in a short PostgreSQL transaction with consistent lock ordering, rechecking offer validity, order assignment and rider capacity.
+8. Commit the assignment and capacity update together. Retries, duplicate queue messages and expired/late acceptance are handled idempotently.
+
+Proposed guarantees will require row locks/conditional updates, durable offer and order constraints, and explicit transaction ownership. The rider capacity check constraint already exists, but by itself does not guarantee correct multi-row dispatch or concurrency behavior. Queue delivery is not assumed exactly once. Radius, retries, fairness and recovery policies will be documented once implemented.
+
+### Planned real-time tracking and payments
+
+- Tracking: authenticate ownership, return an initial snapshot, then stream order state, rider coordinates and ETA through SSE; reconnecting clients resynchronize from authoritative state.
+- ETA: use a documented distance and speed approximation initially. Geographic straight-line distance is not road-routing time.
+- Payments: verify HMAC-SHA256 over the signed timestamp and raw request body, validate amount and order, check replay and event deduplication, and persist payment outcomes transactionally.
+- AI support: tools enforce resource-level authorization on every retrieval; the model receives grounded order facts, not direct database credentials. Missing data and provider errors have explicit fallback behavior.
+
+These features are not yet implemented and are not verified.
+
+## 8. Deployment, reliability and scale
+
+Local Docker Compose runs PostgreSQL 16, Redis 7 and an API image with persistent named data volumes. Host ports: PostgreSQL 5433, Redis 6379, API 8000 (loopback only); internal PostgreSQL remains `db:5432`. Local Compose waits for health checks and migrates at API startup; production deployment should run migrations as a controlled release step before scaling API replicas.
+
+The production target is independently scalable API and worker processes, persistent database, Redis connectivity, HTTPS and long-lived SSE support. Shared state must stay outside individual worker processes. Current liveness checks the application response; readiness checks basic PostgreSQL and Redis access, not complete schema, worker or fairness correctness.
+
+Future verification:
+- Duplicate order creation/payment events; forged or stale signatures.
+- Concurrent offer acceptance and rider capacity tests with real PostgreSQL.
+- Redis stale data and worker failure/recovery, reconnecting SSE, unauthorized access.
+- Simulator and organizer scenario: 100 riders and 300 orders in two minutes; zero double assignments.
+- Measure dispatch latency, error rate and queue backlog. Do not claim production capacity until load-tested.
+
+## 9. Known limitations and trade-offs
+
+- Current actor provisioning crosses PostgreSQL and Redis without a distributed transaction; rollback and best-effort Redis compensation handle ordinary failures, but crash recovery and reconciliation are still needed.
+- JWTs expire after a configured interval; no token revocation list or refresh flow is implemented.
+- Current auth uses database lookup each request for fresh user roles rather than caching role claims.
+- Test suite is present, but a successful full run and deployment are not asserted here.
+- Tests require an explicit isolated PostgreSQL database and Redis logical database, and remove only their own generated actor rows and Redis members during teardown.
+- Numerous mandatory business routes, concurrency guarantees, deployment and operational monitoring remain planned. The modular monolith reduces implementation and deployment complexity but may need independent capacity scaling later.

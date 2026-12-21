@@ -1,0 +1,45 @@
+from fastapi import FastAPI, HTTPException
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.config import settings
+from app.db.redis import redis_client
+from app.db.session import engine
+from app.api.auth import router as auth_router
+from app.api.evaluator import router as evaluator_router
+from app.core.errors import register_error_handlers
+
+app = FastAPI(
+    title=settings.app_name,
+    version="0.1.0",
+)
+app.include_router(auth_router)
+app.include_router(evaluator_router)
+register_error_handlers(app)
+
+
+@app.get("/health", tags=["Health"])
+def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["Health"])
+def readiness_check():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+
+        redis_client.ping()
+
+    except (SQLAlchemyError, RedisError):
+        raise HTTPException(
+            status_code=503,
+            detail="Required dependency unavailable",
+        )
+
+    return {
+        "status": "ready",
+        "database": "ok",
+        "redis": "ok",
+    }
