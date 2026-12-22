@@ -5,8 +5,144 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.models import Order, OrderStatus, Restaurant, User, UserRole
+from app.models import (
+    Order,
+    OrderStatus,
+    Restaurant,
+    User,
+    UserRole,
+    DispatchIntent,
+    Rider,
+)
 from app.schemas.order import CreateOrderRequest
+
+LEGAL_TRANSITIONS = {
+    OrderStatus.PLACED: {
+        OrderStatus.ACCEPTED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.ACCEPTED: {
+        OrderStatus.READY,
+    },
+    OrderStatus.READY: {
+        OrderStatus.PICKED_UP,
+    },
+    OrderStatus.PICKED_UP: {
+        OrderStatus.DELIVERED,
+    },
+    OrderStatus.DELIVERED: set(),
+    OrderStatus.CANCELLED: set(),
+}
+
+
+def lock_order(
+    db: Session,
+    order_id: UUID,
+) -> Order:
+
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+
+    if order is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Order not found",
+        )
+
+    return order
+
+
+def change_status(
+    db: Session,
+    user: User,
+    order_id: UUID,
+    target: OrderStatus,
+) -> Order:
+
+    order = lock_order(db, order_id)
+
+    require_order_access(user, order)
+
+    current = OrderStatus(order.status)
+
+    if target in {
+        OrderStatus.ACCEPTED,
+        OrderStatus.READY,
+    }:
+        if user.role not in {
+            UserRole.RESTAURANT,
+            UserRole.ADMIN,
+        }:
+            raise HTTPException(403, "Access denied")
+
+    elif target == OrderStatus.CANCELLED:
+        if user.role not in {
+            UserRole.CUSTOMER,
+            UserRole.RESTAURANT,
+            UserRole.ADMIN,
+        }:
+            raise HTTPException(403, "Access denied")
+
+    elif target in {
+        OrderStatus.PICKED_UP,
+        OrderStatus.DELIVERED,
+    }:
+        if user.role not in {
+            UserRole.RIDER,
+            UserRole.ADMIN,
+        }:
+            raise HTTPException(403, "Access denied")
+
+    if target not in LEGAL_TRANSITIONS[current]:
+        raise HTTPException(
+            409,
+            f"Illegal transition: {current} -> {target}",
+        )
+
+    if target == OrderStatus.ACCEPTED:
+        if order.paid_at is None:
+            raise HTTPException(
+                409,
+                "Order must be paid before acceptance",
+            )
+
+    if target == OrderStatus.CANCELLED:
+        if order.paid_at is not None:
+            raise HTTPException(
+                409,
+                "Paid orders cannot be cancelled",
+            )
+
+    if target in {
+        OrderStatus.PICKED_UP,
+        OrderStatus.DELIVERED,
+    }:
+        if order.rider_id is None:
+            raise HTTPException(
+                409,
+                "Order has no assigned rider",
+            )
+
+    if target == OrderStatus.READY:
+        db.add(DispatchIntent(order_id=order.id))
+
+    if target == OrderStatus.DELIVERED:
+        rider = db.scalar(
+            select(Rider).where(Rider.user_id == order.rider_id).with_for_update()
+        )
+
+        if rider is None or rider.active_order_count <= 0:
+            raise HTTPException(
+                409,
+                "Invalid rider capacity state",
+            )
+
+        rider.active_order_count -= 1
+
+    order.status = target.value
+
+    db.flush()
+
+    return order
 
 
 def create_order(
