@@ -9,6 +9,7 @@ from app.db.session import engine
 from app.api.auth import router as auth_router
 from app.api.evaluator import router as evaluator_router
 from app.core.errors import register_error_handlers
+from app.api.order import router as order_router
 
 app = FastAPI(
     title=settings.app_name,
@@ -17,6 +18,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(evaluator_router)
 register_error_handlers(app)
+app.include_router(order_router)
 
 
 @app.get("/health", tags=["Health"])
