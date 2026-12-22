@@ -10,6 +10,7 @@ from app.api.auth import router as auth_router
 from app.api.evaluator import router as evaluator_router
 from app.core.errors import register_error_handlers
 from app.api.order import router as order_router
+from app.api.payment import router as payment_router
 
 app = FastAPI(
     title=settings.app_name,
@@ -19,6 +20,7 @@ app.include_router(auth_router)
 app.include_router(evaluator_router)
 register_error_handlers(app)
 app.include_router(order_router)
+app.include_router(payment_router)
 
 
 @app.get("/health", tags=["Health"])

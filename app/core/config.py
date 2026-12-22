@@ -18,6 +18,12 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+    payment_webhook_secret: SecretStr | None = None
+
+    payment_timestamp_tolerance_seconds: int = Field(
+        default=300,
+        gt=0,
+    )
 
 
 settings = Settings()
