@@ -2,7 +2,7 @@
 
 Tomato Live is a backend for order dispatch and live delivery tracking, developed for the India AI Open Round 2 competition. The design targets a city handling 50,000 orders per day, with safe concurrent rider assignment, live tracking, and grounded AI customer support.
 
-**Current status:** Day 1 foundation implemented in the working tree. Order processing, dispatch, tracking and AI support are planned, not yet implemented. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and its current limitations.
+**Current status:** Day 2 order management and signed payment webhooks are implemented and tested locally. Durable READY dispatch intents exist; dispatch workers, live tracking and AI support are planned. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and its current limitations.
 
 ## Technology stack
 
@@ -81,6 +81,8 @@ The repository includes `.env.example`. Copy it to `.env` and supply local or ho
 | `JWT_SECRET` | Required HS256 signing secret (minimum 32 characters) | Generate a random secret |
 | `JWT_EXPIRE_MINUTES` | Access token lifetime | `120` |
 | `ENABLE_EVAL_ENDPOINTS` | Enable evaluator user provisioning | `false` |
+| `PAYMENT_WEBHOOK_SECRET` | HMAC signing secret shared with the evaluator/payment provider | Set through environment; never commit |
+| `PAYMENT_TIMESTAMP_TOLERANCE_SECONDS` | Maximum absolute timestamp difference | `300` |
 
 The local database password and URL must match. Keep secrets in environment variables or the deployment platform's secret store. The sample database password is for local use only.
 
@@ -104,7 +106,7 @@ alembic upgrade head
 alembic check
 ```
 
-Initial migration: `b945bf27176d`, creating `users`, `restaurants` and `riders`.
+Initial migration `b945bf27176d` creates users, restaurants and riders. Revision `f3141fb9142e` adds orders, payment_events and dispatch_intents.
 
 ## API usage
 
@@ -115,6 +117,10 @@ Initial migration: `b945bf27176d`, creating `users`, `restaurants` and `riders`.
 | POST | `/api/auth/login` | Email and password |
 | GET | `/api/auth/me` | Valid JWT bearer token |
 | POST | `/api/eval/actors` | Available only if evaluation is explicitly enabled |
+| POST | `/api/orders` | Customer JWT and Idempotency-Key header |
+| GET | `/api/orders/{order_id}` | Owning customer, owning restaurant, assigned rider or admin |
+| POST | `/api/orders/{order_id}/status` | Authorized actor for requested transition |
+| POST | `/api/payments/webhook` | HMAC-signed raw body and X-Signature header |
 | GET | `/docs` | Interactive documentation |
 
 Errors use a consistent JSON envelope, for example:
@@ -176,9 +182,86 @@ curl -X POST http://localhost:8000/api/eval/actors \
 
 The response contains three lists of actors, with their IDs and signed JWTs; rider records also include capacity. Evaluator-created users do not have passwords. Rider locations and last-seen timestamps are initialized in Redis, and restaurant coordinates are persisted in PostgreSQL. Each call creates new actors; it is not an idempotent operation. An ordinary Redis initialization failure rolls back actor creation in PostgreSQL; Redis entries are removed on a best-effort basis. There is no distributed transaction.
 
+### Orders and lifecycle
+
+Create an order with a customer JWT and a unique client-generated key:
+
+```bash
+curl -X POST http://localhost:8000/api/orders \
+  -H "Authorization: Bearer <customer_token>" \
+  -H "Idempotency-Key: <new_unique_key>" \
+  -H "Content-Type: application/json" \
+  -d '{"restaurant_id":"<restaurant_uuid>","total":500,"delivery_lat":28.4089,"delivery_lng":77.3178}'
+```
+
+The response includes id, status, total, customer_id, restaurant_id,
+rider_id, delivery coordinates, paid_at and timestamps. New orders start
+PLACED with a null paid_at. The two delivery coordinates are optional but
+must be present together. Total is a positive decimal with at most two
+fractional digits, consistently measured in the same monetary units as
+the webhook amount. This is a proposed request schema because the brief
+does not define menu items, pricing or a full order creation payload.
+A production system should compute prices server-side.
+
+Use a distinct key for each new logical order. Retrying the same customer,
+key and normalized payload returns the existing order's current representation
+(200, rather than the original 201). Reusing the key with different data
+returns 409. The unique constraint is scoped by customer so different
+customers can independently use the same key.
+
+Retrieve with GET /api/orders/{order_id}. To change status, send
+`{"status":"ACCEPTED"}` (or another legal target) to
+POST /api/orders/{order_id}/status as the appropriate authorized actor:
+
+| Transition | Authority | Guard |
+|---|---|---|
+| PLACED → ACCEPTED | Owning restaurant or admin | Paid |
+| PLACED → CANCELLED | Owning customer, restaurant or admin | Unpaid |
+| ACCEPTED → READY | Owning restaurant or admin | Durable dispatch intent written atomically |
+| READY → PICKED_UP | Assigned rider or admin | Assigned rider exists |
+| PICKED_UP → DELIVERED | Assigned rider or admin | Release one reserved capacity unit |
+
+All other transitions are rejected with 409; insufficient permissions return
+403. DELIVERED and CANCELLED are terminal. Paid cancellation/refunds are
+outside this implementation. Assignment itself is a Day 3 task.
+
+### Payment webhook
+
+POST /api/payments/webhook accepts a JSON event such as:
+
+```json
+{"id":"<unique_payment_event_id>","type":"payment.succeeded","data":{"order_id":"<order_uuid>","amount":500}}
+```
+
+The required header has form `X-Signature: t=<unix_seconds>,v1=<hex_digest>`.
+The digest is HMAC-SHA256 over the ASCII timestamp, a literal dot and the
+original body bytes, keyed by PAYMENT_WEBHOOK_SECRET. Use the competition
+provided secret via deployment configuration only. The proposed timestamp
+tolerance is 300 seconds; both stale and excessively future events are rejected.
+
+A valid first event returns `{"status":"processed","order_id":"..."}`;
+an identical legitimate retry inside the allowed window returns
+`{"status":"already_processed","order_id":"..."}`. Event ID reuse for
+different data, mismatched amount, cancelled order or a new event for an
+already paid order returns 409. Unrecognized order returns 404, invalid
+signature/timestamp 401 and missing configuration 503. Payment recording and
+paid_at are atomic in PostgreSQL.
+
+Local simulation only (set PAYMENT_WEBHOOK_SECRET in the untracked .env,
+restart the API after configuration changes):
+
+```bash
+python -m scripts.generate_signature  # sign exact one-line JSON for Swagger
+python -m scripts.send_payment        # sends an event and identical retry
+```
+
+The competition evaluator can send the signed events; normal production
+requires a real provider integration, refunds and reconciliation. These
+scripts do not collect money.
+
 ## Testing
 
-The Day 1 suite uses real PostgreSQL and Redis services. Use the dedicated local
+The Day 1–2 suite uses real PostgreSQL and Redis services. Use the dedicated local
 `tomato_test` database on port 5433 and Redis logical DB 1. Do not use an
 operational database.
 
@@ -208,21 +291,31 @@ tables or flush the entire Redis database. Run the suite serially.
 Coverage includes liveness/readiness, password hashing, valid and invalid login,
 expired/tampered JWTs, role and ownership checks, current database roles,
 evaluator provisioning, malformed input, feature gating and Redis failure
-rollback/compensation. Full integration execution must be verified locally.
+rollback/compensation, order ownership and state transitions, duplicate keys,
+signed webhook validation, payment amount and replay checks, and concurrent
+payment/cancellation and READY transitions. Additional races verify different
+payment events for one order and event ID reuse across orders.
+
+The Day 2 follow-up suite was run on a staged copy of the repository with
+real isolated local PostgreSQL and Redis: **56 passed, 1 warning in 2.49s**
+(26 Day 1 cases and 30 Day 2 cases). The warning is Starlette's HTTPX
+TestClient deprecation warning. Run the suite again on the committed version.
+Load testing, actual dispatch and public deployment are not established by
+these tests.
 
 ## Feature status
 
 | Requirement | Current state |
 |---|---|
-| M1 Authentication, authorization, validation | JWT login, current-user endpoint, role/ownership utilities and common error handling implemented; resource authorization awaits business routes |
+| M1 Authentication, authorization, validation | JWT login, current-user endpoint, role/ownership utilities and common error handling implemented; order resource authorization implemented; later routes must enforce it |
 | Evaluator actor hook | Implemented with guarded provisioning and initial Redis location/heartbeat data |
-| M2 Order lifecycle and idempotency | Planned |
+| M2 Order lifecycle and idempotency | Implemented and tested locally; rider pickup/delivery tested with seeded assignment during review |
 | M3 Rider location ingestion and nearby search | Initial location data only; periodic ingestion, search and offline exclusion planned |
-| M4 Asynchronous dispatch and concurrency | Planned |
+| M4 Asynchronous dispatch and concurrency | Durable READY intent implemented; relay, worker, offers and assignment pending |
 | M5 Live tracking and ETA | Planned |
-| M6 Signed payment webhook | Planned |
+| M6 Signed payment webhook | Implemented and tested locally, including signature, timestamp, amount, deduplication and races |
 | M7 Grounded AI support | Planned |
-| Engineering quality | Initial migrations, tests, Dockerfile and Compose configuration present; full verification and deployment pending |
+| Engineering quality | Migrations and 56-case suite verified locally; fresh Docker build, load testing and deployment pending |
 
 ## Deployment
 

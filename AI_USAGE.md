@@ -43,3 +43,21 @@ safer diagnostic logging, user script input validation, and direct dependency
 cleanup. The proposed changes require local PostgreSQL/Redis integration tests
 and a fresh Docker build before they are considered verified. Compensation is
 not a distributed transaction and does not guarantee recovery after a crash.
+
+
+## Day 2 — 22 December 2026: Order management and payments
+
+ChatGPT proposed the order, payment event and dispatch intent models,
+constraints, request schemas, database-backed idempotency and transition
+authorization. I implemented these incrementally and discussed composite
+unique constraints, row locking, atomicity, rider capacity reservation,
+transactional outbox, cancellation/payment races, HMAC signing, raw HTTP
+bytes, event replay protection, async/await and thread pool execution.
+
+- Reviewed migration and order model commit `360b8dd48a2dec56de87c0df250654f14069459f`; local migration head and Alembic check verified.
+- Reviewed order API commit `3e0acd2081f03c3b41ac4e4a30020eb3d2d22258`; 14 independent isolated checks passed including concurrent idempotency.
+- Reviewed state machine commit `493f49d2bce253a0b006193360ba77cd2a0ab672`; 19 isolated checks passed including READY and delivery races with seeded payment/assignment. Actual dispatch remains planned.
+- Reviewed webhook commit `d80e203a9d8336d857b499606c46ecec7040b736`; 25 isolated verification checks passed including signature, freshness, raw body validation, concurrent payment deduplication and cancellation race.
+- ChatGPT prepared the Day 2 test additions, two minor signature/script refinements and documentation updates. All 56 permanent tests passed on a staged working-tree copy using my dedicated local PostgreSQL test DB and Redis DB 1 (2.49 seconds, one Starlette TestClient dependency deprecation warning). Existing development data was not used. Final commit and user-side rerun remain to be reviewed.
+
+AI assistance includes code generation and independent test execution; no actual payment gateway or public deployment is verified. Competition schemas not fully specified in the brief, cancellation rules, currency units and five-minute tolerance are documented implementation choices. No actual credentials are included.

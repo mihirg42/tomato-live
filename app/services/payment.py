@@ -35,7 +35,7 @@ def verify_webhook_signature(
     if match is None:
         raise HTTPException(
             401,
-            "match is none",
+            "Invalid webhook signature",
         )
 
     timestamp_text, supplied_digest = match.groups()
@@ -54,7 +54,7 @@ def verify_webhook_signature(
     ):
         raise HTTPException(
             401,
-            "digest is diff",
+            "Invalid webhook signature",
         )
 
     timestamp = int(timestamp_text)

@@ -4,7 +4,7 @@
 
 Tomato Live targets a single-city food delivery backend processing 50,000 orders per day. Its critical invariants are one active assignment per order, rider capacity limits, payment-confirmed order acceptance and customer-level access control.
 
-The implementation is currently at Day 1: actor schema, authentication, evaluator provisioning, basic connectivity, error handling and local container configuration. The dispatch, order, payment, tracking and AI subsystems below are **proposed future design**, not claims of working functionality.
+The implementation is currently at Day 2: actor schema, authentication, evaluator provisioning, order creation/retrieval, state transitions, signed payment processing and durable READY dispatch intents. The dispatch relay/worker, rider offers, location ingestion, tracking and AI subsystems remain proposed future design.
 
 ## 2. System design
 
@@ -16,8 +16,8 @@ flowchart TD
     Eval[Competition evaluator] -->|Guarded actor provisioning| API
     API -->|Transactions via SQLAlchemy| PG[(PostgreSQL)]
     API -->|Coordinates and heartbeats| RED[(Redis)]
-    Pay[Payment provider - planned] -.->|Signed webhook| API
-    API -.->|Durable dispatch intent| PG
+    Pay[Evaluator / simulated payment provider] -->|Signed webhook| API
+    API -->|Durable dispatch intent| PG
     PG -.->|Outbox relay - planned| Queue[Celery broker on Redis - planned]
     Queue -.-> Worker[Celery worker - planned]
     Worker -.->|Candidate search| RED
@@ -27,7 +27,7 @@ flowchart TD
     API -.->|Authorized tool calls| LLM[LLM provider - planned]
 ```
 
-Solid paths exist in the Day 1 code; dashed paths describe planned extensions. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
+Solid paths exist in the Day 1–2 code; dashed paths describe planned extensions. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
 
 ### Modules
 
@@ -38,7 +38,7 @@ Solid paths exist in the Day 1 code; dashed paths describe planned extensions. P
 | `app/db/` | Engine, session factory, declarative base, Redis client |
 | `app/models/` | Persistent SQLAlchemy mappings and constraints |
 | `app/schemas/` | Validated request/response models |
-| `app/services/` | Application-level orchestration, currently actor provisioning |
+| `app/services/` | Application-level orchestration, actor provisioning, order and payment orchestration |
 | `alembic/` | Reproducible schema migrations |
 | `tests/` | Initial integration test suite |
 
@@ -48,20 +48,50 @@ The synchronous database approach uses a reusable SQLAlchemy engine with a conne
 
 | Storage | Current responsibility | Planned extension |
 |---|---|---|
-| PostgreSQL | User identity, roles, restaurants and rider capacity | Orders, payments, status history, dispatch offers, idempotency and transactional outbox |
+| PostgreSQL | Actor identity, roles, rider capacity, orders, payment events, idempotency and dispatch intents | Dispatch offers, acceptance and recovery |
 | Redis | Rider coordinates in GEO and last seen timestamps in a sorted set | Frequent rider pings, nearby searches, Celery broker and Pub/Sub tracking |
 | LLM provider | Not connected | Grounded support via authorized application tools |
 
 Redis data can be rebuilt from fresh rider updates where appropriate. Losing Redis must not permit double assignment or duplicate payment processing; those decisions will use PostgreSQL transactions and constraints.
 
-## 4. Initial database schema
+## 4. Database schema
 
-Migration `b945bf27176d` defines the current tables.
+Migration `b945bf27176d` defines the actor tables. Migration `f3141fb9142e` adds the order, payment event and dispatch intent tables.
 
 ```mermaid
 erDiagram
     USERS ||--o| RESTAURANTS : has
     USERS ||--o| RIDERS : has
+    USERS ||--o{ ORDERS : places
+    RESTAURANTS ||--o{ ORDERS : prepares
+    RIDERS o|--o{ ORDERS : assigned
+    ORDERS ||--o| PAYMENT_EVENTS : payment
+    ORDERS ||--o| DISPATCH_INTENTS : dispatch
+    ORDERS {
+        uuid id PK
+        uuid customer_id FK
+        uuid restaurant_id FK
+        uuid rider_id FK
+        varchar idempotency_key
+        varchar status
+        numeric total
+        float delivery_lat
+        float delivery_lng
+        timestamptz paid_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    PAYMENT_EVENTS {
+        varchar id PK
+        uuid order_id FK, UK
+        numeric amount
+        timestamptz created_at
+    }
+    DISPATCH_INTENTS {
+        uuid order_id PK, FK
+        timestamptz created_at
+        timestamptz published_at
+    }
     USERS {
         uuid id PK
         varchar name
@@ -87,6 +117,14 @@ erDiagram
 - Rider: one optional profile per user, with foreign key and constraints requiring positive capacity and `0 <= active_order_count <= capacity`.
 - Evaluator-created users have a nullable password hash and receive JWTs directly. They cannot log in with a password.
 
+Orders have a composite unique constraint on (customer_id, idempotency_key),
+positive NUMERIC(12,2) totals, constrained statuses, payment requirements for
+accepted and later stages, rider requirements for pickup/delivery and a paired
+coordinate range check. Customer role is enforced by the API, not its FK.
+The payment event ID is the PK; order_id is also unique, permitting one
+successful payment per order. Dispatch intent order_id is both PK and FK.
+These constraints protect row state, while legal transitions require service logic.
+
 Shared profile IDs simplify ownership checks. Database FK constraints guarantee that a parent user exists but do not independently enforce that a user's role matches the associated profile; actor provisioning currently maintains that rule in application logic.
 
 ## 5. Authentication and authorization
@@ -110,7 +148,7 @@ sequenceDiagram
 
 JWT claims include subject, issuer, issued-at time and expiration; no role claim is trusted from the client. The current role is obtained from PostgreSQL for authorization. The signing secret is stored in environment configuration, never transmitted in the token. JWT payloads are encoded, not encrypted.
 
-Argon2 protects password storage. Unknown or passwordless users use dummy-hash verification before rejection to reduce account-enumeration timing differences. Missing/invalid credentials return 401; insufficient authorization returns 403 in relevant dependencies. Role and ownership helpers exist; order and rider business routes still need to use them when implemented.
+Argon2 protects password storage. Unknown or passwordless users use dummy-hash verification before rejection to reduce account-enumeration timing differences. Missing/invalid credentials return 401; insufficient authorization returns 403 in relevant dependencies. Order retrieval enforces customer, restaurant, assigned rider or admin access. State transitions additionally enforce actor roles. Customer ID for creation is derived from JWT-authenticated identity. Future rider, tracking and AI routes must enforce their own ownership checks.
 
 ## 6. Evaluator flow — implemented
 
@@ -138,19 +176,74 @@ Redis initialization occurs after the SQL inserts have been flushed, but before 
 
 The feature flag is false by default. Evaluator actors cannot be administrators, counts are bounded, and the endpoint is intentionally unauthenticated when enabled. For real production this requires stronger access controls or disabling the route. An initialization error rolls back PostgreSQL and triggers best-effort removal of this batch's Redis members. If the SQL commit fails, Redis compensation is also attempted. This is not atomic across both stores: process crashes, uncertain commits or failed compensation can leave inconsistent state. Future dispatch must validate PostgreSQL state and reconcile stale Redis members. Repeated evaluator calls are not deduplicated.
 
-## 7. Future order and dispatch design
+## 7. Order lifecycle, payment and future dispatch design
 
-Proposed order state machine:
+Implemented order state machine:
 
 ```mermaid
 flowchart LR
+    PLACED -->|Unpaid| CANCELLED
     PLACED -->|Payment confirmed| ACCEPTED
     ACCEPTED --> READY
     READY -->|Assigned rider| PICKED_UP
     PICKED_UP --> DELIVERED
 ```
 
-Cancellation policy and transition authorization will be finalized in the order module. Order assignment is distinct from order status: a READY order can be offered or assigned before pickup.
+Cancellation is allowed only for unpaid PLACED orders by an owning customer,
+owning restaurant or admin. Restaurant/admin may accept paid orders and mark
+them READY. Assigned rider/admin may pick up and deliver; delivery decrements
+reserved capacity exactly once. DELIVERED and CANCELLED are terminal.
+Assignment is distinct from status and will be implemented on Day 3.
+
+### Order idempotency and transaction ownership
+
+POST /api/orders derives customer_id from the authenticated user and uses
+PostgreSQL INSERT ON CONFLICT DO NOTHING RETURNING id against the composite
+unique constraint. At default Read Committed isolation, an overlapping
+conflicting INSERT waits; the loser reads the committed row, compares the
+normalized immutable payload and returns 200 or 409. Different clients may
+reuse the same key. The write route commits the request-scoped SQLAlchemy
+session (authentication already initiated its transaction).
+
+Status updates use SELECT FOR UPDATE to lock the relevant order. The READY
+update and dispatch intent insert commit atomically. Delivery additionally
+locks the assigned rider and decrements its active count in the same
+transaction. Use order-then-rider lock ordering for future assignment.
+
+### Webhook payment processing — implemented
+
+```mermaid
+sequenceDiagram
+    participant E as Evaluator / Provider
+    participant A as Async API route
+    participant W as Thread-pool worker
+    participant P as PostgreSQL
+    E->>A: Signed timestamp + raw JSON bytes
+    A->>A: Verify HMAC, freshness, Pydantic schema
+    A->>W: Await synchronous payment service
+    W->>P: Open transaction; lock order
+    W->>P: Validate event ID, amount, order state
+    W->>P: Insert event; set paid_at; commit
+    W-->>A: Processed or already processed
+    A-->>E: HTTP response
+```
+
+The digest uses HMAC-SHA256 over timestamp+"."+raw body, with constant-time
+comparison and an absolute 300-second timestamp tolerance by default.
+The event ID is durable deduplication, while order uniqueness and row locking
+prevent multiple successful events for an order. Concurrent payment and
+cancellation lock the same order so only one state change wins. Payment event
+and paid_at commit atomically. A signed request is manually documented in
+OpenAPI because the route reads raw bytes; Pydantic validates after signature
+verification. Blocking SQL executes in a thread-pool worker with a separate
+session; the async endpoint still awaits completion. A thread pool is not a
+durable background worker.
+
+The evaluation webhook secret is environment-supplied. No real gateway,
+refunds or payment reconciliation is implemented. A cancelled order can
+reject a successful external payment notification; rejecting a notification
+does not refund money. The amount is client-supplied for this competition
+contract; real commerce requires authoritative pricing.
 
 ### Planned dispatch lifecycle
 
@@ -165,14 +258,13 @@ Cancellation policy and transition authorization will be finalized in the order 
 
 Proposed guarantees will require row locks/conditional updates, durable offer and order constraints, and explicit transaction ownership. The rider capacity check constraint already exists, but by itself does not guarantee correct multi-row dispatch or concurrency behavior. Queue delivery is not assumed exactly once. Radius, retries, fairness and recovery policies will be documented once implemented.
 
-### Planned real-time tracking and payments
+### Planned real-time tracking and support
 
 - Tracking: authenticate ownership, return an initial snapshot, then stream order state, rider coordinates and ETA through SSE; reconnecting clients resynchronize from authoritative state.
 - ETA: use a documented distance and speed approximation initially. Geographic straight-line distance is not road-routing time.
-- Payments: verify HMAC-SHA256 over the signed timestamp and raw request body, validate amount and order, check replay and event deduplication, and persist payment outcomes transactionally.
 - AI support: tools enforce resource-level authorization on every retrieval; the model receives grounded order facts, not direct database credentials. Missing data and provider errors have explicit fallback behavior.
 
-These features are not yet implemented and are not verified.
+Tracking, ETA, and AI support are not yet implemented or verified.
 
 ## 8. Deployment, reliability and scale
 
@@ -180,8 +272,9 @@ Local Docker Compose runs PostgreSQL 16, Redis 7 and an API image with persisten
 
 The production target is independently scalable API and worker processes, persistent database, Redis connectivity, HTTPS and long-lived SSE support. Shared state must stay outside individual worker processes. Current liveness checks the application response; readiness checks basic PostgreSQL and Redis access, not complete schema, worker or fairness correctness.
 
+Verified locally on the staged Day 2 follow-up: 56 tests passed, including duplicate orders/payments, forged/stale/future signatures, payment-cancellation and READY races. A non-blocking Starlette HTTPX deprecation warning remains.
+
 Future verification:
-- Duplicate order creation/payment events; forged or stale signatures.
 - Concurrent offer acceptance and rider capacity tests with real PostgreSQL.
 - Redis stale data and worker failure/recovery, reconnecting SSE, unauthorized access.
 - Simulator and organizer scenario: 100 riders and 300 orders in two minutes; zero double assignments.
@@ -192,6 +285,6 @@ Future verification:
 - Current actor provisioning crosses PostgreSQL and Redis without a distributed transaction; rollback and best-effort Redis compensation handle ordinary failures, but crash recovery and reconciliation are still needed.
 - JWTs expire after a configured interval; no token revocation list or refresh flow is implemented.
 - Current auth uses database lookup each request for fresh user roles rather than caching role claims.
-- Test suite is present, but a successful full run and deployment are not asserted here.
+- Staged Day 2 suite passed 56 cases; repeat on the final committed revision. No public deployment or production load claims.
 - Tests require an explicit isolated PostgreSQL database and Redis logical database, and remove only their own generated actor rows and Redis members during teardown.
 - Numerous mandatory business routes, concurrency guarantees, deployment and operational monitoring remain planned. The modular monolith reduces implementation and deployment complexity but may need independent capacity scaling later.
