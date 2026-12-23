@@ -100,12 +100,30 @@ def test_health(client):
     assert response.json() == {"status": "ok"}
 
 
-def test_readiness(client):
+def test_readiness(client, monkeypatch):
+    monkeypatch.setattr("app.main.check_celery_ready", lambda: True)
     response = client.get("/ready")
 
     assert response.status_code == 200
     assert response.json()["database"] == "ok"
     assert response.json()["redis"] == "ok"
+    assert response.json()["celery"] == "ok"
+
+
+def test_readiness_without_celery_worker(client, monkeypatch):
+    monkeypatch.setattr("app.main.check_celery_ready", lambda: False)
+    assert client.get("/ready").status_code == 503
+    assert client.get("/health").status_code == 200
+
+
+def test_readiness_celery_broker_failure(client, monkeypatch):
+    from kombu.exceptions import OperationalError
+
+    def fail():
+        raise OperationalError("test broker failure")
+
+    monkeypatch.setattr("app.main.check_celery_ready", fail)
+    assert client.get("/ready").status_code == 503
 
 
 def test_me_requires_authentication(client):
