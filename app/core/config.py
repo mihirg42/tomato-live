@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = Field(default=120, gt=0)
 
     enable_eval_endpoints: bool = False
+    dispatch_radius_km: float = Field(default=5.0, gt=0, le=100)
+    celery_broker_url: str = "redis://localhost:6379/2"
 
     model_config = SettingsConfigDict(
         env_file=".env",
