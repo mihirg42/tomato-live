@@ -14,15 +14,23 @@ from app.models import (
 )
 from app.services.location import is_online, nearby_riders
 
+from fastapi import HTTPException
+
 OFFER_SECONDS = 30
 RETRY_SECONDS = 3
 
 
-def lock_rider(db: Session, rider_id: UUID, *, skip_locked=False):
+def lock_rider(
+    db: Session,
+    rider_id: UUID,
+    *,
+    skip_locked=False,
+):
     return db.scalar(
         select(Rider)
         .where(Rider.user_id == rider_id)
         .with_for_update(skip_locked=skip_locked)
+        .execution_options(populate_existing=True)
     )
 
 
@@ -109,3 +117,86 @@ def dispatch_order(db: Session, order_id: UUID) -> UUID | None:
 
     intent.next_attempt_at = datetime.now(UTC) + timedelta(seconds=RETRY_SECONDS)
     return None
+
+
+def list_offers(
+    db: Session,
+    rider_id: UUID,
+):
+    return db.scalars(
+        select(DispatchOffer)
+        .where(
+            DispatchOffer.rider_id == rider_id,
+            DispatchOffer.status == "PENDING",
+            DispatchOffer.expires_at > datetime.now(UTC),
+        )
+        .order_by(DispatchOffer.expires_at)
+    ).all()
+
+
+def accept_offer(db: Session, rider_id: UUID, offer_id: UUID) -> Order:
+
+    # Retrieve the initial offer.
+    initial = db.get(DispatchOffer, offer_id)
+
+    if initial is None:
+        raise HTTPException(404, "Offer not found")
+
+    if initial.rider_id != rider_id:
+        raise HTTPException(403, "Access denied")
+
+    # Lock the order before locking the rider.
+    order = db.scalar(
+        select(Order).where(Order.id == initial.order_id).with_for_update()
+    )
+
+    # Retrieve the latest offer state after acquiring the order lock.
+    offer = db.scalar(
+        select(DispatchOffer)
+        .where(DispatchOffer.id == offer_id)
+        .execution_options(populate_existing=True)
+    )
+
+    # Idempotent acceptance.
+    if offer.status == "ACCEPTED" and order.rider_id == rider_id:
+        return order
+
+    # Check whether the order is still assignable.
+    if order.status != OrderStatus.READY or order.rider_id is not None:
+        raise HTTPException(
+            409,
+            "Order is no longer assignable",
+        )
+
+    # Lock the rider.
+    rider = lock_rider(db, rider_id)
+
+    if rider is None:
+        raise HTTPException(404, "Rider not found")
+
+    # Validate the offer after acquiring both locks.
+    if offer.status != "PENDING" or offer.expires_at <= datetime.now(UTC):
+        raise HTTPException(
+            409,
+            "Offer expired or unavailable",
+        )
+
+    # Ensure sufficient rider capacity.
+    if rider.active_order_count >= rider.capacity:
+        raise HTTPException(
+            409,
+            "Rider capacity reached",
+        )
+
+    # Confirm that the rider is still online.
+    if not is_online(rider_id):
+        raise HTTPException(409, "Rider offline")
+
+    # Assign the order and consume rider capacity.
+    order.rider_id = rider_id
+    rider.active_order_count += 1
+    offer.status = "ACCEPTED"
+
+    db.flush()
+
+    return order
