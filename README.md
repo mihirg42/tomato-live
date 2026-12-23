@@ -322,3 +322,20 @@ these tests.
 The local Compose configuration is for development. A competition deployment needs a reachable HTTPS web service, durable PostgreSQL, Redis compatible with the chosen GEO/queue features, a background worker and SSE support. Inject deployment secrets through the hosting environment; run schema migrations during release. Keep the evaluator feature flag enabled only on the competition evaluation environment.
 
 No live deployment URL is recorded yet.
+
+### Day 3 — rider locations and dispatch
+
+`POST /api/riders/{id}/location` (rider's bearer token): JSON `{"lat":28.4089,"lng":77.3178}`. Send every five seconds; no client timestamp. `GET /api/riders/{id}/offers` returns active `{"offers":[{"offer_id":"...","order_id":"..."}]}`.
+`POST /api/riders/{id}/offers/{offer_id}/accept`: no request body; returns the assigned order (still READY). Repeating an accepted offer returns the order without increasing capacity. Expired/unavailable offers return 409. Only the owning rider or admin may access these routes.
+
+Start local API, worker and one beat process in separate activated terminals:
+
+```sh
+python -m pip install -r requirements.txt
+alembic upgrade head
+python -m uvicorn app.main:app --reload
+celery -A app.celery_app:celery_app worker --loglevel=INFO --pool=solo
+celery -A app.celery_app:celery_app beat --loglevel=INFO
+```
+
+Or rebuild Compose: `docker compose up -d --build`. Keep only one beat instance; workers can scale independently. Local Redis DB 0 stores coordinates; DB 2 is the Celery broker. `DISPATCH_RADIUS_KM=5`, heartbeat timeout 60s and offers last 30s. Send regular location pings during manual testing. Run integration tests without a live worker against the guarded test PostgreSQL database and Redis DB 1. Do not point worker/beat at the test database while tests run.

@@ -61,3 +61,7 @@ bytes, event replay protection, async/await and thread pool execution.
 - ChatGPT prepared the Day 2 test additions, two minor signature/script refinements and documentation updates. All 56 permanent tests passed on a staged working-tree copy using my dedicated local PostgreSQL test DB and Redis DB 1 (2.49 seconds, one Starlette TestClient dependency deprecation warning). Existing development data was not used. Final commit and user-side rerun remain to be reviewed.
 
 AI assistance includes code generation and independent test execution; no actual payment gateway or public deployment is verified. Competition schemas not fully specified in the brief, cancellation rules, currency units and five-minute tolerance are documented implementation choices. No actual credentials are included.
+
+### Day 3 — AI-assisted implementation draft
+
+AI proposed the rider location API, offer schema/migration, candidate filtering, transactional reservation and acceptance, Celery Beat publication lease, and integration tests. Review every change and explain the lock ordering, retry lease, expiry behavior and Redis/SQL consistency limitations. Record actual test and live worker evidence after running them; generated code alone is not proof of implementation.
