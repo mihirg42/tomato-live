@@ -16,6 +16,7 @@ from app.api.order import router as order_router
 from app.api.payment import router as payment_router
 from app.api.rider import router as rider_router
 from app.api.tracking import router as tracking_router
+from app.api.support import router as support_router
 
 app = FastAPI(
     title=settings.app_name,
@@ -83,3 +84,4 @@ app.include_router(order_router)
 app.include_router(payment_router)
 app.include_router(rider_router)
 app.include_router(tracking_router)
+app.include_router(support_router)

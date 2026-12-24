@@ -87,12 +87,21 @@ def classify_delay(order: Order, location_state: str) -> str:
 
 
 def get_tracking_snapshot(
-    order_id: UUID, credentials: HTTPAuthorizationCredentials | None
+    order_id: UUID,
+    credentials: HTTPAuthorizationCredentials | None,
+    *,
+    customer_only: bool = False
 ) -> dict:
     with SessionLocal() as db:
         user = get_current_user(credentials, db)
 
-        if user.role not in (UserRole.CUSTOMER, UserRole.ADMIN):
+        allowed_roles = (
+            (UserRole.CUSTOMER,)
+            if customer_only
+            else (UserRole.CUSTOMER, UserRole.ADMIN)
+        )
+
+        if user.role not in allowed_roles:
             raise HTTPException(
                 403,
                 "Insufficient permissions",

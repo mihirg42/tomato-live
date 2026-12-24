@@ -27,5 +27,15 @@ class Settings(BaseSettings):
         gt=0,
     )
 
+    llm_api_key: SecretStr | None = None
+
+    llm_model: str = "gemma-4-26b-a4b-it"
+
+    llm_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        le=60,
+    )
+
 
 settings = Settings()
