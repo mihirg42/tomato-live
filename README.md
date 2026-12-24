@@ -2,7 +2,7 @@
 
 Tomato Live is a backend for order dispatch and live delivery tracking, developed for the India AI Open Round 2 competition. The design targets a city handling 50,000 orders per day, with safe concurrent rider assignment, live tracking, and grounded AI customer support.
 
-**Current status:** Day 2 order management and signed payment webhooks are implemented and tested locally. Durable READY dispatch intents exist; dispatch workers, live tracking and AI support are planned. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and its current limitations.
+**Current status:** Authentication, orders, signed payment webhooks, durable Celery dispatch, rider offers, live SSE tracking, heuristic ETA and grounded AI support are implemented. Day 4 regression tests use real isolated PostgreSQL/Redis and simulated LLM responses; live model, production load and deployment verification remain separate. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and its current limitations.
 
 ## Technology stack
 
@@ -15,7 +15,9 @@ Tomato Live is a backend for order dispatch and live delivery tracking, develope
 | Authentication | PyJWT (HS256), Argon2 via pwdlib |
 | Testing | pytest, FastAPI TestClient (HTTPX) |
 | Development and packaging | Docker Compose, Git |
-| Planned | Celery dispatch workers, SSE tracking, LLM tool calling |
+| Asynchronous dispatch | Celery workers and Beat, Redis broker |
+| Live tracking | Server-Sent Events (SSE) |
+| AI support | Gemma via Google GenerateContent REST API, HTTPX, deterministic fallback |
 
 ## Quick start
 
@@ -83,6 +85,9 @@ The repository includes `.env.example`. Copy it to `.env` and supply local or ho
 | `ENABLE_EVAL_ENDPOINTS` | Enable evaluator user provisioning | `false` |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC signing secret shared with the evaluator/payment provider | Set through environment; never commit |
 | `PAYMENT_TIMESTAMP_TOLERANCE_SECONDS` | Maximum absolute timestamp difference | `300` |
+| `LLM_API_KEY` | Optional Google API key; keep server-side | Unset uses fallback |
+| `LLM_MODEL` | Tool-call classifier | `gemma-4-26b-a4b-it` |
+| `LLM_TIMEOUT_SECONDS` | HTTPX timeout setting for provider requests | `15` |
 
 The local database password and URL must match. Keep secrets in environment variables or the deployment platform's secret store. The sample database password is for local use only.
 
@@ -261,7 +266,7 @@ scripts do not collect money.
 
 ## Testing
 
-The Day 1–2 suite uses real PostgreSQL and Redis services. Use the dedicated local
+The integration suite uses real PostgreSQL and Redis services. The support contract tests simulate the provider and storage; Day 4 integration tests also exercise real test-owned database and Redis records. Use the dedicated local
 `tomato_test` database on port 5433 and Redis logical DB 1. Do not use an
 operational database.
 
@@ -310,12 +315,12 @@ these tests.
 | M1 Authentication, authorization, validation | JWT login, current-user endpoint, role/ownership utilities and common error handling implemented; order resource authorization implemented; later routes must enforce it |
 | Evaluator actor hook | Implemented with guarded provisioning and initial Redis location/heartbeat data |
 | M2 Order lifecycle and idempotency | Implemented and tested locally; rider pickup/delivery tested with seeded assignment during review |
-| M3 Rider location ingestion and nearby search | Initial location data only; periodic ingestion, search and offline exclusion planned |
-| M4 Asynchronous dispatch and concurrency | Durable READY intent implemented; relay, worker, offers and assignment pending |
-| M5 Live tracking and ETA | Planned |
+| M3 Rider location ingestion and nearby search | Implemented with Redis GEO and server heartbeat freshness |
+| M4 Asynchronous dispatch and concurrency | Durable intents, Celery worker/Beat, expiring offers and atomic capacity-safe assignment implemented |
+| M5 Live tracking and ETA | Authenticated SSE snapshots/updates, location freshness and heuristic ETA implemented and locally tested |
 | M6 Signed payment webhook | Implemented and tested locally, including signature, timestamp, amount, deduplication and races |
-| M7 Grounded AI support | Planned |
-| Engineering quality | Migrations and 56-case suite verified locally; fresh Docker build, load testing and deployment pending |
+| M7 Grounded AI support | Customer-owned order access, tracking/delay/both tool intents, grounded rendering and fallback implemented; live Gemma verification separate |
+| Engineering quality | Staged Day 4 suite: 151 tests passed using guarded local services and simulated provider; load and deployment verification pending |
 
 ## Deployment
 
@@ -339,3 +344,64 @@ celery -A app.celery_app:celery_app beat --loglevel=INFO
 ```
 
 Or rebuild Compose: `docker compose up -d --build`. Keep only one beat instance; workers can scale independently. Local Redis DB 0 stores coordinates; DB 2 is the Celery broker. `DISPATCH_RADIUS_KM=5`, heartbeat timeout 60s and offers last 30s. Send regular location pings during manual testing. Run integration tests without a live worker against the guarded test PostgreSQL database and Redis DB 1. Do not point worker/beat at the test database while tests run.
+
+
+### Day 4 — live tracking and grounded support
+
+Tracking uses an authenticated GET and streams `text/event-stream`. The owning
+customer and admins can track an order. Other users are rejected before opening
+the stream. Supply a valid order ID and bearer token:
+
+```bash
+curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  "http://localhost:8000/api/orders/$ORDER_ID/track"
+```
+
+The stream sends `retry: 2000`, an initial `snapshot`, changed `update` events,
+and idle heartbeat comments (15 seconds). A new connection reads current state.
+The server polls every two seconds, rechecks authorization, and closes on
+terminal status, disconnect or a `tracking_error`. Missing/stale/unavailable
+rider location is explicit and never replaced with fabricated coordinates.
+
+Customer support is a synchronous POST authorized only for the owning customer:
+
+```bash
+curl -X POST "http://localhost:8000/api/support/ask" \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order and why is it late?\"}"
+```
+
+Gemma classifies the text as tracking, delay or both with a single validated
+function call. The backend retrieves current facts itself and renders the
+answer. `source` is `llm_tool` for an accepted provider response or `fallback`
+when the provider is missing, unavailable or returns an invalid response.
+No actual order context is sent to the model, but the customer's submitted
+question is sent to Google and may itself contain personal data. Avoid sending
+unnecessary personal information in prompts.
+
+Run the Day 4 suite with the isolated test URLs above:
+
+```bash
+python -m pytest -v tests/test_day4.py tests/test_support.py
+python -m pytest -v
+```
+
+Day 4.5 staged verification: 151 passing tests, including 43 new Day 4 tests
+and 40 support contract tests. New coverage includes ETA, delay classification,
+fresh/stale/missing Redis data, SSE authentication/updates/heartbeat/error
+closure, role revalidation, and real-storage support with a simulated provider.
+The active-stream tests drive the async generator directly; they do not measure
+real proxy throughput. Tests never require a live Google API key.
+
+Optional live provider check (uses the configured API key and consumes quota):
+
+```bash
+python -c 'from app.services.support import request_tool_call; print(request_tool_call("Where is my order?")); print(request_tool_call("Why is my order late?")); print(request_tool_call("Where is my order and why is it late?"))'
+```
+
+Expected classifications are `tracking`, `delay`, and `both`. Provider
+availability and classification accuracy are not established by the mock
+tests. The ETA is a heuristic, not a routing-service guarantee; polling cost
+scales with active connections. Production SSE proxy, load and live model
+verification remain separate.

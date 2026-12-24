@@ -65,3 +65,29 @@ AI assistance includes code generation and independent test execution; no actual
 ### Day 3 — AI-assisted implementation draft
 
 AI proposed the rider location API, offer schema/migration, candidate filtering, transactional reservation and acceptance, Celery Beat publication lease, and integration tests. Review every change and explain the lock ordering, retry lease, expiry behavior and Redis/SQL consistency limitations. Record actual test and live worker evidence after running them; generated code alone is not proof of implementation.
+
+
+## Day 4 — 24 December 2026: Live tracking and grounded AI support
+
+ChatGPT assisted with tracking snapshots, Haversine-based ETA, delay
+classification, the authenticated SSE generator and the customer-only support
+endpoint. It explained async generators, thread pools, polling and Redis
+Pub/Sub trade-offs, tool schemas and API integration. Gemma
+(`gemma-4-26b-a4b-it`) was chosen by the developer; the implementation uses the
+Google REST API, validates tool calls and renders factual answers locally.
+The model is not given direct access to the database.
+
+- Reviewed amended support commit `7fa868cb7165e1d7f4e0518592a0fbcdfaae3f7b`;
+  108 repository tests passed using guarded PostgreSQL/Redis services.
+- AI generated a patch for the combined tracking/delay intent and its tests.
+- AI prepared Day 4.5 regression tests and documentation; 151 tests passed
+  in a staged copy (43 additional Day 4 cases). The tests used isolated
+  PostgreSQL/Redis and simulated LLM responses, without modifying the
+  development database or requiring a real API key.
+- A live Google request had returned HTTP 503 during development. The
+  retry/fallback implementation is covered by simulated failures; successful
+  live Gemma function calling, production load and deployment are not claimed
+  by the staged test results.
+
+Review the patch, rerun the suite, and record actual deployment/provider
+evidence separately before submission.

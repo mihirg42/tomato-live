@@ -4,11 +4,11 @@
 
 Tomato Live targets a single-city food delivery backend processing 50,000 orders per day. Its critical invariants are one active assignment per order, rider capacity limits, payment-confirmed order acceptance and customer-level access control.
 
-The implementation is currently at Day 2: actor schema, authentication, evaluator provisioning, order creation/retrieval, state transitions, signed payment processing and durable READY dispatch intents. The dispatch relay/worker, rider offers, location ingestion, tracking and AI subsystems remain proposed future design.
+Day 4 implements the actor, order, payment, location, asynchronous dispatch, tracking/ETA and grounded support subsystems. Local regression and real-storage integration tests verify selected correctness properties; the 50,000-orders/day target and live LLM behaviour are not certified by these tests.
 
 ## 2. System design
 
-A modular monolith is chosen to minimize deployment complexity under the competition deadline. The HTTP application contains cohesive modules; a separate worker will run asynchronous dispatch when implemented.
+A modular monolith is chosen to minimize deployment complexity under the competition deadline. The HTTP application contains cohesive modules; separate Celery workers execute asynchronous dispatch and Celery Beat schedules scans.
 
 ```mermaid
 flowchart TD
@@ -18,16 +18,16 @@ flowchart TD
     API -->|Coordinates and heartbeats| RED[(Redis)]
     Pay[Evaluator / simulated payment provider] -->|Signed webhook| API
     API -->|Durable dispatch intent| PG
-    PG -.->|Outbox relay - planned| Queue[Celery broker on Redis - planned]
-    Queue -.-> Worker[Celery worker - planned]
-    Worker -.->|Candidate search| RED
-    Worker -.->|Offers and assignment transactions| PG
-    RED -.->|Events| API
-    API -.->|SSE tracking| Actor
-    API -.->|Authorized tool calls| LLM[LLM provider - planned]
+    Beat[Celery Beat] -->|Periodic scans| Queue[Celery broker on Redis]
+    Queue --> Worker[Celery worker]
+    Worker -->|Claim intents and persist offers| PG
+    Worker -->|Publish dispatch tasks| Queue
+    Worker -->|Candidate search| RED
+    API -->|SSE tracking| Actor
+    API -->|Question and tool schema| LLM[Gemma provider]
 ```
 
-Solid paths exist in the Day 1–2 code; dashed paths describe planned extensions. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
+The diagram shows implemented paths. Tracking polls PostgreSQL and Redis; it does not currently use Redis Pub/Sub. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
 
 ### Modules
 
@@ -48,9 +48,9 @@ The synchronous database approach uses a reusable SQLAlchemy engine with a conne
 
 | Storage | Current responsibility | Planned extension |
 |---|---|---|
-| PostgreSQL | Actor identity, roles, rider capacity, orders, payment events, idempotency and dispatch intents | Dispatch offers, acceptance and recovery |
-| Redis | Rider coordinates in GEO and last seen timestamps in a sorted set | Frequent rider pings, nearby searches, Celery broker and Pub/Sub tracking |
-| LLM provider | Not connected | Grounded support via authorized application tools |
+| PostgreSQL | Actor identity, roles, rider capacity, orders, payment events, idempotency, dispatch intents and offers | Additional operational observability |
+| Redis | Rider coordinates, heartbeat timestamps, nearby search and Celery broker | Shared tracking subscriptions/Pub/Sub (future) |
+| LLM provider | Optional intent classifier through GenerateContent REST API; no direct database access | Live provider evaluation and observability |
 
 Redis data can be rebuilt from fresh rider updates where appropriate. Losing Redis must not permit double assignment or duplicate payment processing; those decisions will use PostgreSQL transactions and constraints.
 
@@ -258,13 +258,47 @@ contract; real commerce requires authoritative pricing.
 
 Proposed guarantees will require row locks/conditional updates, durable offer and order constraints, and explicit transaction ownership. The rider capacity check constraint already exists, but by itself does not guarantee correct multi-row dispatch or concurrency behavior. Queue delivery is not assumed exactly once. Radius, retries, fairness and recovery policies will be documented once implemented.
 
-### Planned real-time tracking and support
+### Implemented real-time tracking and support
 
-- Tracking: authenticate ownership, return an initial snapshot, then stream order state, rider coordinates and ETA through SSE; reconnecting clients resynchronize from authoritative state.
-- ETA: use a documented distance and speed approximation initially. Geographic straight-line distance is not road-routing time.
-- AI support: tools enforce resource-level authorization on every retrieval; the model receives grounded order facts, not direct database credentials. Missing data and provider errors have explicit fallback behavior.
+- **Tracking:** customers may track their own order and administrators may
+  track any order. Initial authorization precedes HTTP 200. The async SSE
+  generator reads a fresh snapshot every two seconds via a thread pool; each
+  read uses a short-lived synchronous SQLAlchemy session and rechecks current
+  authorization. Changed snapshots are streamed immediately on the next poll.
+  Idle connections receive a heartbeat every 15 seconds; terminal orders,
+  disconnects and authorization/DB errors close the stream. Reconnection
+  reads current state rather than replaying historical events.
+- **Rider location:** a Redis transaction reads GEO coordinates and heartbeat
+  together. Missing, stale (60 seconds or older), and unavailable data yield
+  explicit state and absent coordinates. PostgreSQL and Redis are not a
+  distributed atomic snapshot.
+- **ETA:** Haversine distance × 1.3, average speed 20 km/h, rounded up; READY
+  orders include rider-to-restaurant plus restaurant-to-delivery travel and
+  two minutes for pickup. PICKED_UP uses rider-to-delivery distance.
+  DELIVERED returns zero; insufficient coordinates or inactive/cancelled
+  orders without an applicable estimate return null. No traffic or routing
+  service is used.
+- **Delay:** rules use elapsed time since the order's updated_at timestamp and
+  known assignment/location state. They report observed conditions, not
+  inferred causes such as traffic.
+- **Support:** only the owning customer can call the support endpoint. The
+  backend checks authorization before calling Gemma, sends only the question
+  and function declaration (the question itself might contain personal data),
+  validates exactly one get_order_context tool call with an allowlisted
+  tracking/delay/both intent, and retrieves fresh authorized facts again.
+  It renders the answer from those facts, not from generated prose.
+  An unconfigured or failing provider or invalid tool response falls back to
+  keyword-based intent selection. Temporary 502/503/504 responses have bounded
+  retries with backoff and jitter; timeout settings apply to provider HTTP
+  operations, not a strict end-to-end deadline.
 
-Tracking, ETA, and AI support are not yet implemented or verified.
+Polling duplicates work across concurrent streams. With N active streams,
+two-second polling implies approximately N/2 snapshot reads per second,
+before initial requests; this is a sizing estimate rather than measured
+capacity. Shared subscriptions or Redis Pub/Sub may reduce repeated reads,
+but are not implemented. Actual proxy behavior and production load remain to
+be measured. The staged suite verifies 151 tests including 43 new Day 4 cases
+against isolated services, with the provider simulated.
 
 ## 8. Deployment, reliability and scale
 
