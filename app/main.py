@@ -15,6 +15,7 @@ from app.core.errors import register_error_handlers
 from app.api.order import router as order_router
 from app.api.payment import router as payment_router
 from app.api.rider import router as rider_router
+from app.api.tracking import router as tracking_router
 
 app = FastAPI(
     title=settings.app_name,
@@ -81,3 +82,4 @@ register_error_handlers(app)
 app.include_router(order_router)
 app.include_router(payment_router)
 app.include_router(rider_router)
+app.include_router(tracking_router)
