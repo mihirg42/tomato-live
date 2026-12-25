@@ -1,0 +1,68 @@
+# Disposable, private simulator environment. Never use these fixture secrets in deployment.
+# Always start with: docker compose -p tomato-load -f compose.load.yaml up -d --build
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://loadtest:loadtest-local-only@db:5432/tomato_load
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/2
+  JWT_SECRET: simulator-only-signing-secret-never-deploy
+  PAYMENT_WEBHOOK_SECRET: simulator-only-webhook-secret
+  ENABLE_EVAL_ENDPOINTS: "true"
+  LLM_API_KEY: ""
+  LOAD_TEST_ONLY: tomato-load
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: loadtest
+      POSTGRES_PASSWORD: loadtest-local-only
+      POSTGRES_DB: tomato_load
+    volumes:
+      - load_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loadtest -d tomato_load"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    environment: *app-env
+    volumes:
+      - ./scripts:/app/scripts:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head &&
+      python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+  worker:
+    build: .
+    environment: *app-env
+    depends_on:
+      api:
+        condition: service_healthy
+    command: celery -A app.celery_app:celery_app worker --loglevel=INFO --concurrency=4
+  beat:
+    build: .
+    environment: *app-env
+    depends_on:
+      api:
+        condition: service_healthy
+    command: celery -A app.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule --pidfile=/tmp/celerybeat.pid
+
+volumes:
+  load_postgres:

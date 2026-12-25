@@ -1,0 +1,36 @@
+{
+  "passed": true,
+  "requested_orders": 200,
+  "riders": 100,
+  "elapsed_seconds": 61.643,
+  "deadline_seconds": 120.0,
+  "submission_window_seconds": 60.0,
+  "created_by_deadline": 200,
+  "last_create_seconds": 59.711,
+  "accepted": 200,
+  "delivered": 200,
+  "ready_request_to_accept_response_seconds": {
+    "p50": 1.206,
+    "p95": 1.989,
+    "max": 2.189
+  },
+  "confirmed_double_assignment": 0,
+  "audit_samples": 62,
+  "sampled_assignment_violations_max": 0,
+  "sampled_capacity_violations_max": 0,
+  "final_db_audit": {
+    "orders": 200,
+    "assigned": 200,
+    "delivered": 200,
+    "assignment_violations": 0,
+    "capacity_violations": 0,
+    "active_slots": 0
+  },
+  "http_status_counts": {
+    "200": 8443,
+    "201": 200
+  },
+  "errors": {},
+  "timed_out": false,
+  "workload_failed": false
+}
