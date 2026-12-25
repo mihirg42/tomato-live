@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     llm_api_key: SecretStr | None = None
 
-    llm_model: str = "gemma-4-26b-a4b-it"
+    llm_model: str = "gemini-3.1-flash-lite"
 
     llm_timeout_seconds: float = Field(
         default=15.0,

@@ -73,7 +73,7 @@ ChatGPT assisted with tracking snapshots, Haversine-based ETA, delay
 classification, the authenticated SSE generator and the customer-only support
 endpoint. It explained async generators, thread pools, polling and Redis
 Pub/Sub trade-offs, tool schemas and API integration. Gemma
-(`gemma-4-26b-a4b-it`) was chosen by the developer; the implementation uses the
+(`gemma-4-26b-a4b-it`) was initially chosen by the developer; the implementation uses the
 Google REST API, validates tool calls and renders factual answers locally.
 The model is not given direct access to the database.
 
@@ -91,3 +91,18 @@ The model is not given direct access to the database.
 
 Review the patch, rerun the suite, and record actual deployment/provider
 evidence separately before submission.
+
+### Provider configuration change — 25 December 2026
+
+The developer switched the configured model from `gemma-4-26b-a4b-it`
+to Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`). The switch is reflected
+in the local application settings and environment example. ChatGPT prepared
+documentation updates to reflect the change. The Google GenerateContent REST
+integration, allowlisted tool intents, authorization, deterministic rendering,
+and fallback design remain unchanged.
+
+The earlier HTTP 503 and read-timeout observations relate to the previous
+Gemma integration. The 151-test Day 4 regression result used simulated
+provider responses and does not establish live Gemini 3.1 Flash-Lite behavior.
+Record successful live tool calls and observed latency separately before
+claiming provider verification.

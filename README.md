@@ -17,7 +17,7 @@ Tomato Live is a backend for order dispatch and live delivery tracking, develope
 | Development and packaging | Docker Compose, Git |
 | Asynchronous dispatch | Celery workers and Beat, Redis broker |
 | Live tracking | Server-Sent Events (SSE) |
-| AI support | Gemma via Google GenerateContent REST API, HTTPX, deterministic fallback |
+| AI support | Gemini 3.1 Flash-Lite via Google GenerateContent REST API, HTTPX, deterministic fallback |
 
 ## Quick start
 
@@ -86,7 +86,7 @@ The repository includes `.env.example`. Copy it to `.env` and supply local or ho
 | `PAYMENT_WEBHOOK_SECRET` | HMAC signing secret shared with the evaluator/payment provider | Set through environment; never commit |
 | `PAYMENT_TIMESTAMP_TOLERANCE_SECONDS` | Maximum absolute timestamp difference | `300` |
 | `LLM_API_KEY` | Optional Google API key; keep server-side | Unset uses fallback |
-| `LLM_MODEL` | Tool-call classifier | `gemma-4-26b-a4b-it` |
+| `LLM_MODEL` | Tool-call classifier | `gemini-3.1-flash-lite` |
 | `LLM_TIMEOUT_SECONDS` | HTTPX timeout setting for provider requests | `15` |
 
 The local database password and URL must match. Keep secrets in environment variables or the deployment platform's secret store. The sample database password is for local use only.
@@ -319,7 +319,7 @@ these tests.
 | M4 Asynchronous dispatch and concurrency | Durable intents, Celery worker/Beat, expiring offers and atomic capacity-safe assignment implemented |
 | M5 Live tracking and ETA | Authenticated SSE snapshots/updates, location freshness and heuristic ETA implemented and locally tested |
 | M6 Signed payment webhook | Implemented and tested locally, including signature, timestamp, amount, deduplication and races |
-| M7 Grounded AI support | Customer-owned order access, tracking/delay/both tool intents, grounded rendering and fallback implemented; live Gemma verification separate |
+| M7 Grounded AI support | Customer-owned order access, tracking/delay/both tool intents, grounded rendering and fallback implemented; live Gemini 3.1 Flash-Lite verification separate |
 | Engineering quality | Staged Day 4 suite: 151 tests passed using guarded local services and simulated provider; load and deployment verification pending |
 
 ## Deployment
@@ -372,8 +372,9 @@ curl -X POST "http://localhost:8000/api/support/ask" \
   -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order and why is it late?\"}"
 ```
 
-Gemma classifies the text as tracking, delay or both with a single validated
-function call. The backend retrieves current facts itself and renders the
+The configured model, Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`),
+classifies the text as tracking, delay or both with a single validated
+function call. The model can be selected through `LLM_MODEL`. The backend retrieves current facts itself and renders the
 answer. `source` is `llm_tool` for an accepted provider response or `fallback`
 when the provider is missing, unavailable or returns an invalid response.
 No actual order context is sent to the model, but the customer's submitted

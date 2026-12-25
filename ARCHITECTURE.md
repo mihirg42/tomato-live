@@ -24,7 +24,7 @@ flowchart TD
     Worker -->|Publish dispatch tasks| Queue
     Worker -->|Candidate search| RED
     API -->|SSE tracking| Actor
-    API -->|Question and tool schema| LLM[Gemma provider]
+    API -->|Question and tool schema| LLM[Gemini 3.1 Flash-Lite]
 ```
 
 The diagram shows implemented paths. Tracking polls PostgreSQL and Redis; it does not currently use Redis Pub/Sub. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
@@ -50,7 +50,7 @@ The synchronous database approach uses a reusable SQLAlchemy engine with a conne
 |---|---|---|
 | PostgreSQL | Actor identity, roles, rider capacity, orders, payment events, idempotency, dispatch intents and offers | Additional operational observability |
 | Redis | Rider coordinates, heartbeat timestamps, nearby search and Celery broker | Shared tracking subscriptions/Pub/Sub (future) |
-| LLM provider | Optional intent classifier through GenerateContent REST API; no direct database access | Live provider evaluation and observability |
+| LLM provider | Optional Gemini 3.1 Flash-Lite intent classifier through GenerateContent REST API; no direct database access | Live provider evaluation and observability |
 
 Redis data can be rebuilt from fresh rider updates where appropriate. Losing Redis must not permit double assignment or duplicate payment processing; those decisions will use PostgreSQL transactions and constraints.
 
@@ -282,7 +282,8 @@ Proposed guarantees will require row locks/conditional updates, durable offer an
   known assignment/location state. They report observed conditions, not
   inferred causes such as traffic.
 - **Support:** only the owning customer can call the support endpoint. The
-  backend checks authorization before calling Gemma, sends only the question
+  backend checks authorization before calling the configured Gemini 3.1
+  Flash-Lite model (`gemini-3.1-flash-lite`), sends only the question
   and function declaration (the question itself might contain personal data),
   validates exactly one get_order_context tool call with an allowlisted
   tracking/delay/both intent, and retrieves fresh authorized facts again.
@@ -298,7 +299,9 @@ before initial requests; this is a sizing estimate rather than measured
 capacity. Shared subscriptions or Redis Pub/Sub may reduce repeated reads,
 but are not implemented. Actual proxy behavior and production load remain to
 be measured. The staged suite verifies 151 tests including 43 new Day 4 cases
-against isolated services, with the provider simulated.
+against isolated services, with the provider simulated. Changing `LLM_MODEL`
+does not alter the authorization, validated tool contract or deterministic
+rendering; live model compatibility and classification remain to be verified.
 
 ## 8. Deployment, reliability and scale
 
