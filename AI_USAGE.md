@@ -106,3 +106,35 @@ Gemma integration. The 151-test Day 4 regression result used simulated
 provider responses and does not establish live Gemini 3.1 Flash-Lite behavior.
 Record successful live tool calls and observed latency separately before
 claiming provider verification.
+
+## Day 5 — 26 December 2026: Load testing, reliability and public deployment
+
+- ChatGPT helped implement the guarded local load simulator, percentile
+  and SQL audit logic, test workflow, and interpret the 200/300-order
+  benchmark results. The committed JSON results show zero confirmed double
+  assignment and capacity violations; synthetic throughput is not a
+  production scalability claim.
+- ChatGPT proposed local reliability diagnostics and fault-injection checks.
+  I ran the local recovery scenarios and reported successful results; the
+  optional reliability script and notes were not included in the public
+  repository.
+- After AWS access problems, I chose Railway Hobby. ChatGPT helped design
+  five services, private database/broker references, migration pre-deploy,
+  HTTPS configuration and the Psycopg URL compatibility patch. I configured
+  and deployed the services.
+- ChatGPT generated the Railway deployment patch and public smoke script.
+  It reviewed commit `a9f8fcc1f5a743fa411b2eab7eef87a7794167dc` and
+  independently reran 151 local tests (3.62s), checked Python syntax,
+  database URL normalization and the SSE event parser. No live deployment
+  was independently executed by ChatGPT during that review.
+- I ran the public smoke test. Earlier attempts had a read timeout and
+  unmatched-offer timeout. ChatGPT explained how an older READY order may
+  reserve a new rider's capacity and suggested isolating the test location.
+  I changed the smoke-test coordinates and reported a successful run
+  (60.99s wall time) including `source=llm_tool` and SSE delivery updates.
+  The exact cause of the earlier failures was not independently confirmed.
+- ChatGPT explained test login creation, restart checks and SSE
+  heartbeats/reconnection, and prepared the final documentation patch.
+  Manual login/restart/reconnection results must be recorded separately
+  once confirmed. No credentials, JWTs or payment signing keys are
+  included in the documentation.
