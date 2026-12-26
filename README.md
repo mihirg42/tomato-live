@@ -2,7 +2,7 @@
 
 Tomato Live is a backend for order dispatch and live delivery tracking, developed for the India AI Open Round 2 competition. The design targets a city handling 50,000 orders per day, with safe concurrent rider assignment, live tracking, and grounded AI customer support.
 
-**Current status (26 December 2026):** Authentication, orders, signed payment webhooks, durable Celery dispatch, rider offers, live SSE tracking, heuristic ETA and grounded AI support are implemented. The Railway competition deployment has completed a developer-reported public end-to-end smoke test including a live Gemini tool call. Local regression and synthetic load-test results are documented below; deployed throughput and high availability are not established.
+**Current status (26 December 2026):** Authentication, orders, signed payment webhooks, durable Celery dispatch, rider offers, live SSE tracking, heuristic ETA and grounded AI support are implemented. The Railway competition deployment has completed a developer-reported public end-to-end smoke test including a live Gemini tool call. Local regression, synthetic Compose benchmarks and a successful isolated Railway replica benchmark are documented below; sustained production throughput and high availability are not established.
 
 - **Live API:** https://tomato-live-mihir.up.railway.app
 - **Swagger:** https://tomato-live-mihir.up.railway.app/docs
@@ -335,7 +335,7 @@ using isolated local PostgreSQL and Redis.
 | M5 Live tracking and ETA | Authenticated SSE snapshots/updates, location freshness and heuristic ETA implemented; public snapshot/update test passed |
 | M6 Signed payment webhook | Implemented and tested locally, including signature, timestamp, amount, deduplication and races |
 | M7 Grounded AI support | Customer-owned order access, tracking/delay/both intents and grounded fallback; public smoke test reported source=llm_tool |
-| Engineering quality | 151 regression tests passed; committed 200/300-order local benchmarks passed; public single-order smoke test passed (reported) |
+| Engineering quality | 151 regression tests passed; committed 200/300-order local benchmarks passed; isolated Railway replica delivered 300 orders in 104.782s; public single-order smoke test passed (reported) |
 
 ## Deployment
 
@@ -556,6 +556,52 @@ Raw JSON: [200 orders](benchmarks/load-200-results.json) and
 [300 orders](benchmarks/load-300-results.json). These are local synthetic
 workloads with prompt simulated rider movement and delivery. They do not
 certify Railway capacity, real-world delivery times or 50,000 orders/day.
+
+### Hosted load-test evidence — isolated Railway replica
+
+On 26 December 2026, an authorized synthetic load retest ran against a
+temporary, production-comparable Railway replica in Singapore
+(`load-retest-d6c6b2`). The replica used separate PostgreSQL and Redis
+storage and evaluation credentials. API, Worker, Beat, PostgreSQL and
+Redis were colocated in the Singapore region. This was **not a load test
+of the primary competition deployment**. The temporary replica was removed
+after the run.
+
+| Metric | Railway replica |
+| --- | ---: |
+| Requested orders / simulated riders | 300 / 100 |
+| Deadline (s) | 120 |
+| Orders created / accepted / delivered | 300 / 300 / 300 |
+| Total elapsed (s) | 104.782 |
+| READY request to accept response P50 (s) | 5.988 |
+| READY request to accept response P95 (s) | 17.227 |
+| READY request to accept response max (s) | 24.420 |
+| Confirmed double assignments | 0 |
+| Database audit samples | 102 |
+| Maximum sampled assignment violations | 0 |
+| Maximum sampled capacity violations | 0 |
+| Maximum observed PostgreSQL connections | 14 |
+| Maximum observed PostgreSQL lock waits | 1 |
+| Maximum observed due dispatch intents | 7 |
+| Maximum observed default-queue waiting messages | 2 |
+| Successful HTTP responses (including 300 order creations) | 5,247 |
+| Recorded request/workload errors | 0 |
+| Final active rider slots | 0 |
+| Final due intents / default-queue waiting messages | 0 / 0 |
+| Result | PASS |
+
+The run completed the 300-order/100-rider workload within the 120-second
+benchmark and found no assignment or capacity violations in the recorded
+audits. The earlier hosted trial had failed to finish within the deadline
+with services in different regions; the colocated retest subsequently passed.
+This comparison does not isolate region placement as the sole cause.
+
+The queue observation covers waiting messages on the default Redis-backed
+Celery queue; it excludes reserved/running tasks. The results above summarize
+the recorded retest rather than representing a new raw JSON benchmark file.
+They are evidence of the measured synthetic workload on the temporary
+replica, not a guarantee of primary deployment performance, sustained
+50,000-orders/day throughput, actual delivery travel times or high availability.
 
 ### Public deployment evidence and remaining checks
 
