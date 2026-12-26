@@ -4,7 +4,7 @@
 
 Tomato Live targets a single-city food delivery backend processing 50,000 orders per day. Its critical invariants are one active assignment per order, rider capacity limits, payment-confirmed order acceptance and customer-level access control.
 
-Day 4 implements the actor, order, payment, location, asynchronous dispatch, tracking/ETA and grounded support subsystems. Local regression and real-storage integration tests verify selected correctness properties; the 50,000-orders/day target and live LLM behaviour are not certified by these tests.
+The actor, order, payment, location, asynchronous dispatch, tracking/ETA and grounded support subsystems are implemented. The 151-case local regression suite and two local synthetic load tests passed. The developer reported a successful public Railway smoke test, including a live Gemini tool call. These results do not establish the 50,000-orders/day target or production capacity.
 
 ## 2. System design
 
@@ -172,11 +172,11 @@ sequenceDiagram
 
 Staged flushing explicitly inserts parents before dependent profiles and fixes a foreign key insertion-order bug observed during development. A flush does not commit. If a database insertion fails, the whole transaction rolls back.
 
-Redis initialization occurs after the SQL inserts have been flushed, but before the durable database commit. GEO key `riders:geo` stores longitude and latitude; `riders:last_seen` is a separate timestamp-scored sorted set. Coordinate data and freshness distinguish a nearby rider from an online one. Initial evaluator coordinates are the requested point; individual rider movement ingestion is not yet implemented.
+Redis initialization occurs after the SQL inserts have been flushed, but before the durable database commit. GEO key `riders:geo` stores longitude and latitude; `riders:last_seen` is a separate timestamp-scored sorted set. Coordinate data and freshness distinguish a nearby rider from an online one. Initial evaluator coordinates are the requested point; subsequent rider location updates use the authenticated rider location endpoint.
 
 The feature flag is false by default. Evaluator actors cannot be administrators, counts are bounded, and the endpoint is intentionally unauthenticated when enabled. For real production this requires stronger access controls or disabling the route. An initialization error rolls back PostgreSQL and triggers best-effort removal of this batch's Redis members. If the SQL commit fails, Redis compensation is also attempted. This is not atomic across both stores: process crashes, uncertain commits or failed compensation can leave inconsistent state. Future dispatch must validate PostgreSQL state and reconcile stale Redis members. Repeated evaluator calls are not deduplicated.
 
-## 7. Order lifecycle, payment and future dispatch design
+## 7. Order lifecycle, payment and dispatch design
 
 Implemented order state machine:
 
@@ -208,7 +208,7 @@ session (authentication already initiated its transaction).
 Status updates use SELECT FOR UPDATE to lock the relevant order. The READY
 update and dispatch intent insert commit atomically. Delivery additionally
 locks the assigned rider and decrements its active count in the same
-transaction. Use order-then-rider lock ordering for future assignment.
+transaction. Assignment uses order-then-rider lock ordering.
 
 ### Webhook payment processing — implemented
 
@@ -245,7 +245,7 @@ reject a successful external payment notification; rejecting a notification
 does not refund money. The amount is client-supplied for this competition
 contract; real commerce requires authoritative pricing.
 
-### Planned dispatch lifecycle
+### Implemented dispatch lifecycle
 
 1. A restaurant marks a paid, accepted order READY.
 2. The order transition and durable dispatch intent are written in one PostgreSQL transaction (transactional outbox).
@@ -256,7 +256,7 @@ contract; real commerce requires authoritative pricing.
 7. Acceptance executes in a short PostgreSQL transaction with consistent lock ordering, rechecking offer validity, order assignment and rider capacity.
 8. Commit the assignment and capacity update together. Retries, duplicate queue messages and expired/late acceptance are handled idempotently.
 
-Proposed guarantees will require row locks/conditional updates, durable offer and order constraints, and explicit transaction ownership. The rider capacity check constraint already exists, but by itself does not guarantee correct multi-row dispatch or concurrency behavior. Queue delivery is not assumed exactly once. Radius, retries, fairness and recovery policies will be documented once implemented.
+Row locks, partial unique offer indexes and explicit transaction ownership enforce the implemented assignment and capacity rules. The rider capacity check constraint alone cannot guarantee multi-row dispatch correctness. Queue delivery is not assumed exactly once; durable recovery, expiry, radius and candidate selection are described in the Day 3 dispatch design below.
 
 ### Implemented real-time tracking and support
 
@@ -297,37 +297,89 @@ Polling duplicates work across concurrent streams. With N active streams,
 two-second polling implies approximately N/2 snapshot reads per second,
 before initial requests; this is a sizing estimate rather than measured
 capacity. Shared subscriptions or Redis Pub/Sub may reduce repeated reads,
-but are not implemented. Actual proxy behavior and production load remain to
-be measured. The staged suite verifies 151 tests including 43 new Day 4 cases
-against isolated services, with the provider simulated. Changing `LLM_MODEL`
-does not alter the authorization, validated tool contract or deterministic
-rendering; live model compatibility and classification remain to be verified.
+but are not implemented. The developer-reported public smoke test verified
+SSE snapshot/update delivery and one successful live tool call. Concurrent
+stream capacity and sustained deployed load remain unmeasured. The local
+151-test suite uses isolated services and simulated provider responses;
+changing `LLM_MODEL` does not alter authorization or deterministic rendering.
 
 ## 8. Deployment, reliability and scale
 
 Local Docker Compose runs PostgreSQL 16, Redis 7 and an API image with persistent named data volumes. Host ports: PostgreSQL 5433, Redis 6379, API 8000 (loopback only); internal PostgreSQL remains `db:5432`. Local Compose waits for health checks and migrates at API startup; production deployment should run migrations as a controlled release step before scaling API replicas.
 
-The production target is independently scalable API and worker processes, persistent database, Redis connectivity, HTTPS and long-lived SSE support. Shared state must stay outside individual worker processes. Current liveness checks the application response; readiness checks basic PostgreSQL and Redis access, not complete schema, worker or fairness correctness.
+### Railway deployment
 
-Verified locally on the staged Day 2 follow-up: 56 tests passed, including duplicate orders/payments, forged/stale/future signatures, payment-cancellation and READY races. A non-blocking Starlette HTTPX deprecation warning remains.
+The competition deployment uses a single Railway project and environment
+with five services. API, Worker and Beat use the same repository Dockerfile
+with different start commands. Only the API has a public HTTPS domain.
 
-Future verification:
-- Concurrent offer acceptance and rider capacity tests with real PostgreSQL.
-- Redis stale data and worker failure/recovery, reconnecting SSE, unauthorized access.
-- Simulator and organizer scenario: 100 riders and 300 orders in two minutes; zero double assignments.
-- Measure dispatch latency, error rate and queue backlog. Do not claim production capacity until load-tested.
+```mermaid
+flowchart TD
+    Client[Customer / evaluator] -->|HTTPS and SSE| Edge[Railway public edge]
+    subgraph Railway[Railway private network]
+        API[FastAPI / Uvicorn]
+        PG[(PostgreSQL persistent storage)]
+        Redis[(Redis persistent storage)]
+        Worker[Celery worker - concurrency 2]
+        Beat[Celery Beat - one replica]
+        API --> PG
+        API --> Redis
+        Beat -->|dispatch.scan - broker DB 2| Redis
+        Redis --> Worker
+        Worker --> PG
+        Worker --> Redis
+    end
+    Edge --> API
+    API -->|Tool-call classifier| Gemini[Gemini REST API]
+```
+
+- API base URL: https://tomato-live-mihir.up.railway.app.
+- PostgreSQL and Redis stay on private service references. Redis logical DB 0
+  stores rider location/heartbeat state; DB 2 is the queue broker.
+- API executes `alembic upgrade head` as its pre-deploy command. Worker and
+  Beat must start after initial migration. Settings normalize the hosted
+  PostgreSQL URL for Psycopg 3.
+- One API instance, one worker service with two worker processes, and one
+  Beat scheduler are the initial documented configuration. API and worker
+  processes can scale independently; the current deployment is not HA.
+- `/health` is process liveness. `/ready` checks PostgreSQL, Redis, broker
+  connectivity and a Celery worker ping. It does not prove the Beat scheduler
+  is producing work, the queue is draining, or assignment is correct.
+- Railway terminates HTTPS and has a finite HTTP request lifetime. A
+  15-second SSE heartbeat reduces idle disconnections; clients still need
+  to reconnect and receive a fresh snapshot rather than historical replay.
+- Keep evaluator provisioning enabled only for the competition environment,
+  shared secrets in service variables, and the services awake throughout
+  the evaluation window.
+
+### Verification and operational scope
+
+- 151 tests passed in 3.62s in an independent local regression run of
+  commit `a9f8fcc1f5a743fa411b2eab7eef87a7794167dc`, using guarded test
+  PostgreSQL and Redis.
+- The committed isolated Compose benchmarks delivered 200 orders in 61.643s
+  and 300 orders in 91.742s with 100 riders, zero confirmed double assignments
+  and zero sampled/final capacity violations. P95 READY-to-accept response
+  latency was 1.989s and 2.316s respectively. The workload is synthetic.
+- A developer-reported public smoke test completed a single order with
+  successful dispatch, live Gemini tool use and SSE updates. Earlier
+  transient timeouts and unmatched-offer failures were observed.
+- Controlled restart/reconnection evidence and sustained deployed capacity
+  remain separate checks. Monitor queue backlog, request errors, DB
+  connections, resource usage and uptime. The organizer's load test and
+  availability through 31 January 2027 are not yet established.
 
 ## 9. Known limitations and trade-offs
 
 - Current actor provisioning crosses PostgreSQL and Redis without a distributed transaction; rollback and best-effort Redis compensation handle ordinary failures, but crash recovery and reconciliation are still needed.
 - JWTs expire after a configured interval; no token revocation list or refresh flow is implemented.
 - Current auth uses database lookup each request for fresh user roles rather than caching role claims.
-- Staged Day 2 suite passed 56 cases; repeat on the final committed revision. No public deployment or production load claims.
+- Public deployment is single-instance and does not provide automatic failover; local load results are not a deployed throughput guarantee.
 - Tests require an explicit isolated PostgreSQL database and Redis logical database, and remove only their own generated actor rows and Redis members during teardown.
-- Numerous mandatory business routes, concurrency guarantees, deployment and operational monitoring remain planned. The modular monolith reduces implementation and deployment complexity but may need independent capacity scaling later.
+- Evaluator actor creation is unauthenticated when enabled by design. A real production environment needs additional abuse controls or a disabled evaluator route, plus stronger operational monitoring and scaling as required.
 
 ### Day 3 dispatch design
 
 READY transaction persists a dispatch intent. Celery Beat emits a scan every second; a worker claims due intents using short publication leases and SKIP LOCKED, then enqueues one dispatch task per order. A lost publish is retried after lease expiry; a lost task or failed transaction remains due. A duplicate job locks its order and checks current assignment, offer status and next_attempt_at before doing work. Published_at is now the most recent publication lease timestamp, not proof of broker delivery.
 
-Redis GEOSEARCH finds candidates within 5 km of the restaurant; heartbeat sorted-set scores exclude riders whose most recent ping is 60 seconds old or older. PostgreSQL confirms rider existence and capacity. Pending unexpired offers reserve slots; one pending and one accepted offer per order are separately enforced by partial unique indexes. Offer creation and assignment lock order then rider; acceptance refreshes the locked rider row, checks expiry/freshness and updates order, offer and count atomically. Delivery releases capacity in the existing order service. Expiry uses a stored deadline, never a sleeping worker; new candidates are preferred, then previously offered riders in least-recently-offered order. If no eligible candidate, retry after three seconds. No hard real-time guarantee; clock sync, Redis availability, DB latency and queue backlog matter. Redis freshness and coordinates are advisory, not transactionally coupled to PostgreSQL. Stale entries filtered; periodic cleanup is future work. Load, crash recovery and deployment must be verified separately.
+Redis GEOSEARCH finds candidates within 5 km of the restaurant; heartbeat sorted-set scores exclude riders whose most recent ping is 60 seconds old or older. PostgreSQL confirms rider existence and capacity. Pending unexpired offers reserve slots; one pending and one accepted offer per order are separately enforced by partial unique indexes. Offer creation and assignment lock order then rider; acceptance refreshes the locked rider row, checks expiry/freshness and updates order, offer and count atomically. Delivery releases capacity in the existing order service. Expiry uses a stored deadline, never a sleeping worker; new candidates are preferred, then previously offered riders in least-recently-offered order. If no eligible candidate, retry after three seconds. No hard real-time guarantee; clock sync, Redis availability, DB latency and queue backlog matter. Redis freshness and coordinates are advisory, not transactionally coupled to PostgreSQL. Stale entries filtered; periodic cleanup is future work. Local synthetic load and public smoke evidence are recorded above; sustained deployed load and failure recovery remain separate validation concerns.

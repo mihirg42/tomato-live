@@ -2,7 +2,14 @@
 
 Tomato Live is a backend for order dispatch and live delivery tracking, developed for the India AI Open Round 2 competition. The design targets a city handling 50,000 orders per day, with safe concurrent rider assignment, live tracking, and grounded AI customer support.
 
-**Current status:** Authentication, orders, signed payment webhooks, durable Celery dispatch, rider offers, live SSE tracking, heuristic ETA and grounded AI support are implemented. Day 4 regression tests use real isolated PostgreSQL/Redis and simulated LLM responses; live model, production load and deployment verification remain separate. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and its current limitations.
+**Current status (26 December 2026):** Authentication, orders, signed payment webhooks, durable Celery dispatch, rider offers, live SSE tracking, heuristic ETA and grounded AI support are implemented. The Railway competition deployment has completed a developer-reported public end-to-end smoke test including a live Gemini tool call. Local regression and synthetic load-test results are documented below; deployed throughput and high availability are not established.
+
+- **Live API:** https://tomato-live-mihir.up.railway.app
+- **Swagger:** https://tomato-live-mihir.up.railway.app/docs
+- **Health:** https://tomato-live-mihir.up.railway.app/health
+- **Readiness:** https://tomato-live-mihir.up.railway.app/ready
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for design and limitations and [AI_USAGE.md](AI_USAGE.md) for AI assistance and verification history.
 
 ## Technology stack
 
@@ -66,7 +73,8 @@ curl http://localhost:8000/health
 curl http://localhost:8000/ready
 ```
 
-Interactive API: http://localhost:8000/docs  
+Interactive API: http://localhost:8000/docs
+
 OpenAPI schema: http://localhost:8000/openapi.json
 
 ## Configuration
@@ -118,7 +126,7 @@ Initial migration `b945bf27176d` creates users, restaurants and riders. Revision
 | Method | Endpoint | Authorization |
 |---|---|---|
 | GET | `/health` | Public; API liveness |
-| GET | `/ready` | Public; basic PostgreSQL and Redis connectivity |
+| GET | `/ready` | Public; PostgreSQL, Redis, broker and worker response |
 | POST | `/api/auth/login` | Email and password |
 | GET | `/api/auth/me` | Valid JWT bearer token |
 | POST | `/api/eval/actors` | Available only if evaluation is explicitly enabled |
@@ -126,6 +134,11 @@ Initial migration `b945bf27176d` creates users, restaurants and riders. Revision
 | GET | `/api/orders/{order_id}` | Owning customer, owning restaurant, assigned rider or admin |
 | POST | `/api/orders/{order_id}/status` | Authorized actor for requested transition |
 | POST | `/api/payments/webhook` | HMAC-signed raw body and X-Signature header |
+| POST | `/api/riders/{rider_id}/location` | Owning rider or admin |
+| GET | `/api/riders/{rider_id}/offers` | Owning rider or admin |
+| POST | `/api/riders/{rider_id}/offers/{offer_id}/accept` | Owning rider or admin |
+| GET | `/api/orders/{order_id}/track` | Owning customer or admin; SSE |
+| POST | `/api/support/ask` | Owning customer |
 | GET | `/docs` | Interactive documentation |
 
 Errors use a consistent JSON envelope, for example:
@@ -305,28 +318,33 @@ The Day 2 follow-up suite was run on a staged copy of the repository with
 real isolated local PostgreSQL and Redis: **56 passed, 1 warning in 2.49s**
 (26 Day 1 cases and 30 Day 2 cases). The warning is Starlette's HTTPX
 TestClient deprecation warning. Run the suite again on the committed version.
-Load testing, actual dispatch and public deployment are not established by
-these tests.
+That historical suite did not establish load or deployment behavior.
+The later 151-test suite was independently rerun on commit
+`a9f8fcc1f5a743fa411b2eab7eef87a7794167dc`: **151 passed in 3.62s**
+using isolated local PostgreSQL and Redis.
 
 ## Feature status
 
 | Requirement | Current state |
 |---|---|
-| M1 Authentication, authorization, validation | JWT login, current-user endpoint, role/ownership utilities and common error handling implemented; order resource authorization implemented; later routes must enforce it |
+| M1 Authentication, authorization, validation | JWT login, current-user endpoint, role/ownership checks and common error handling implemented and locally tested |
 | Evaluator actor hook | Implemented with guarded provisioning and initial Redis location/heartbeat data |
-| M2 Order lifecycle and idempotency | Implemented and tested locally; rider pickup/delivery tested with seeded assignment during review |
+| M2 Order lifecycle and idempotency | Implemented and tested locally; public smoke test completed order creation through delivery |
 | M3 Rider location ingestion and nearby search | Implemented with Redis GEO and server heartbeat freshness |
 | M4 Asynchronous dispatch and concurrency | Durable intents, Celery worker/Beat, expiring offers and atomic capacity-safe assignment implemented |
-| M5 Live tracking and ETA | Authenticated SSE snapshots/updates, location freshness and heuristic ETA implemented and locally tested |
+| M5 Live tracking and ETA | Authenticated SSE snapshots/updates, location freshness and heuristic ETA implemented; public snapshot/update test passed |
 | M6 Signed payment webhook | Implemented and tested locally, including signature, timestamp, amount, deduplication and races |
-| M7 Grounded AI support | Customer-owned order access, tracking/delay/both tool intents, grounded rendering and fallback implemented; live Gemini 3.1 Flash-Lite verification separate |
-| Engineering quality | Staged Day 4 suite: 151 tests passed using guarded local services and simulated provider; load and deployment verification pending |
+| M7 Grounded AI support | Customer-owned order access, tracking/delay/both intents and grounded fallback; public smoke test reported source=llm_tool |
+| Engineering quality | 151 regression tests passed; committed 200/300-order local benchmarks passed; public single-order smoke test passed (reported) |
 
 ## Deployment
 
 The local Compose configuration is for development. A competition deployment needs a reachable HTTPS web service, durable PostgreSQL, Redis compatible with the chosen GEO/queue features, a background worker and SSE support. Inject deployment secrets through the hosting environment; run schema migrations during release. Keep the evaluator feature flag enabled only on the competition evaluation environment.
 
-No live deployment URL is recorded yet.
+The competition API is hosted at https://tomato-live-mihir.up.railway.app.
+Use the live URLs above and the Railway configuration below. Only the API
+requires a public domain. The deployment is intended to remain accessible
+through 31 January 2027; future availability must be monitored, not assumed.
 
 ### Day 3 — rider locations and dispatch
 
@@ -404,8 +422,8 @@ python -c 'from app.services.support import request_tool_call; print(request_too
 Expected classifications are `tracking`, `delay`, and `both`. Provider
 availability and classification accuracy are not established by the mock
 tests. The ETA is a heuristic, not a routing-service guarantee; polling cost
-scales with active connections. Production SSE proxy, load and live model
-verification remain separate.
+scales with active connections. The public smoke test verifies a single
+stream and live tool call; concurrent SSE capacity remains unmeasured.
 
 ### Railway competition deployment
 
@@ -448,7 +466,7 @@ To run a single synthetic order through the public endpoints from a local
 activated virtual environment:
 
 ```bash
-python -m scripts.smoke_deployment https://YOUR-API.up.railway.app
+python -m scripts.smoke_deployment https://tomato-live-mihir.up.railway.app
 ```
 
 Enter the competition payment signing secret privately when prompted. The
@@ -460,4 +478,98 @@ Never run the isolated Compose load simulator against this deployment.
 Public SSE clients need to reconnect after platform connection limits;
 reconnecting reads a new snapshot.
 
-Live deployment and resource capacity must be independently verified.
+### Test login and evaluator instructions
+
+Use the competition evaluator endpoint `POST /api/eval/actors` with
+`ENABLE_EVAL_ENDPOINTS=true` to create customers, restaurants and riders
+and obtain fresh access tokens without shared passwords. This endpoint is
+intentionally enabled only for the competition environment.
+
+For manually provisioned accounts, the intended demo login identifiers are
+`customer@example.com`, `restaurant@example.com` and `rider@example.com`.
+Use the actual passwords supplied privately by the deployment owner; account
+creation and successful login should be verified before sharing them. No
+shared passwords or payment/JWT signing secrets are committed. An authorized
+operator can create accounts using Railway CLI:
+
+```bash
+railway login
+railway link
+railway ssh --service API
+# Inside the API container:
+cd /app
+python -m scripts.create_user
+```
+
+Use `POST /api/auth/login`, then authorize Swagger with the returned access
+token. Use `GET /api/auth/me` to obtain the current actor ID.
+
+### Day 5 — reproducible local load testing
+
+Use the dedicated `compose.load.yaml` only. It provisions a fresh
+`tomato_load` database and Redis instance in a separate Compose project.
+The simulator refuses non-load environments and requires a fresh database
+by default. Its scripts are mounted read-only into the API container.
+
+```bash
+docker compose -p tomato-load -f compose.load.yaml up -d --build
+# Repeat this check until it returns ready:
+docker compose -p tomato-load -f compose.load.yaml exec -T api python -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=5).read().decode())'
+docker compose -p tomato-load -f compose.load.yaml exec -T api python -m scripts.load_test --orders 200 --riders 100 --submit-window 60 --deadline 120
+```
+
+Ensure API readiness before starting. Between runs delete only the disposable
+load project's volumes, then rebuild and verify readiness:
+
+```bash
+docker compose -p tomato-load -f compose.load.yaml down -v
+docker compose -p tomato-load -f compose.load.yaml up -d --build
+# Repeat the readiness check above before starting.
+docker compose -p tomato-load -f compose.load.yaml exec -T api python -m scripts.load_test --orders 300 --riders 100 --submit-window 90 --deadline 120
+docker compose -p tomato-load -f compose.load.yaml down -v
+```
+
+**Warning:** `down -v` permanently removes the named volumes of the selected
+Compose project. The above commands intentionally target only `tomato-load`;
+never use them against your development or live database.
+
+Committed benchmark evidence (100 simulated riders in each run; 120-second
+deadline):
+
+| Metric | 200 orders | 300 orders |
+| --- | ---: | ---: |
+| Orders created / accepted / delivered | 200 / 200 / 200 | 300 / 300 / 300 |
+| Submission window (s) | 60 | 90 |
+| Total elapsed (s) | 61.643 | 91.742 |
+| READY request to accept response P50 (s) | 1.206 | 1.311 |
+| READY request to accept response P95 (s) | 1.989 | 2.316 |
+| READY request to accept response max (s) | 2.189 | 5.172 |
+| Confirmed double assignments | 0 | 0 |
+| Maximum sampled assignment violations | 0 | 0 |
+| Maximum sampled capacity violations | 0 | 0 |
+| Final active slots | 0 | 0 |
+| Result | PASS | PASS |
+
+Raw JSON: [200 orders](benchmarks/load-200-results.json) and
+[300 orders](benchmarks/load-300-results.json). These are local synthetic
+workloads with prompt simulated rider movement and delivery. They do not
+certify Railway capacity, real-world delivery times or 50,000 orders/day.
+
+### Public deployment evidence and remaining checks
+
+On 26 December 2026 the developer reported a successful end-to-end public
+smoke test: readiness, actor provisioning, order retry, signed payment
+deduplication, rider offer/assignment, live Gemini support (`source=llm_tool`),
+SSE snapshot and updates, and final delivery. Total wall time was 60.99 seconds
+(including interactive secret entry and network waits), not a dispatch latency
+measurement. Earlier runs timed out or received no matching rider offer.
+Changing the test coordinates was followed by a successful run; interference
+from earlier unfinished synthetic orders is plausible but was not confirmed.
+Run the smoke test only against the authorized evaluation environment.
+
+Manual login verification, controlled API/worker restart and SSE reconnection
+checks are separate acceptance items; confirm their results before marking
+them complete. Review and remove only known synthetic test data if necessary
+before opening the deployment to evaluators. Do not erase the live database
+or expose database ports or credentials. Monitor Railway usage and uptime
+through the evaluation window.
