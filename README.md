@@ -485,24 +485,26 @@ Use the competition evaluator endpoint `POST /api/eval/actors` with
 and obtain fresh access tokens without shared passwords. This endpoint is
 intentionally enabled only for the competition environment.
 
-For manually provisioned accounts, the intended demo login identifiers are
-`customer@example.com`, `restaurant@example.com` and `rider@example.com`.
-Use the actual passwords supplied privately by the deployment owner; account
-creation and successful login should be verified before sharing them. No
-shared passwords or payment/JWT signing secrets are committed. An authorized
-operator can create accounts using Railway CLI:
+For manual evaluation with Swagger, use these intentionally public, dedicated
+competition-only accounts:
 
-```bash
-railway login
-railway link
-railway ssh --service API
-# Inside the API container:
-cd /app
-python -m scripts.create_user
-```
+| Role | Email | Demo password |
+|---|---|---|
+| Customer | `evaluation.customer@example.com` | `TomatoDemo-Customer-2026!` |
+| Restaurant | `evaluation.restaurant@example.com` | `TomatoDemo-Restaurant-2026!` |
+| Rider | `evaluation.rider@example.com` | `TomatoDemo-Rider-2026!` |
 
-Use `POST /api/auth/login`, then authorize Swagger with the returned access
-token. Use `GET /api/auth/me` to obtain the current actor ID.
+These shared accounts are non-admin and only for disposable synthetic test data.
+Do not reuse their passwords elsewhere, enter real customer data, or use them
+for automated load tests. For isolated test actors, use the evaluator hook above.
+Never commit real credentials, database credentials or signing secrets.
+
+Open the [live Swagger UI](https://tomato-live-mihir.up.railway.app/docs).
+Use `POST /api/auth/login` with the email and demo password for the role, copy
+the returned access token into Swagger's **Authorize** dialog, then call
+`GET /api/auth/me` to confirm the actor ID and role. Repeat login and
+authorization to switch roles. Riders must send a location heartbeat before
+receiving dispatch offers.
 
 ### Day 5 — reproducible local load testing
 
