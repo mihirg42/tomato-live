@@ -1,4 +1,4 @@
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +7,15 @@ class Settings(BaseSettings):
 
     database_url: str
     redis_url: str
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def use_psycopg(cls, value: str) -> str:
+        # Hosted Postgres commonly supplies a plain postgresql:// URL.
+        for prefix in ("postgresql://", "postgres://"):
+            if value.startswith(prefix):
+                return "postgresql+psycopg://" + value[len(prefix):]
+        return value
 
     jwt_secret: SecretStr = Field(min_length=32)
     jwt_expire_minutes: int = Field(default=120, gt=0)

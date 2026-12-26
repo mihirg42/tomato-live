@@ -406,3 +406,58 @@ availability and classification accuracy are not established by the mock
 tests. The ETA is a heuristic, not a routing-service guarantee; polling cost
 scales with active connections. Production SSE proxy, load and live model
 verification remain separate.
+
+### Railway competition deployment
+
+Use a single Railway project and environment containing PostgreSQL, Redis,
+and three services built from this repository's Dockerfile. Keep PostgreSQL,
+Redis, Worker and Beat private; generate a public HTTPS domain only for API.
+Attach persistent storage to the database services. Do not enable sleeping
+or scale Beat beyond one replica.
+
+Configure these variables on API, Worker and Beat (service names are example
+names; match your Railway project):
+
+```dotenv
+DATABASE_URL=${{Postgres.DATABASE_URL}}
+REDIS_URL=${{Redis.REDIS_URL}}
+CELERY_BROKER_URL=redis://${{Redis.REDISUSER}}:${{Redis.REDISPASSWORD}}@${{Redis.REDISHOST}}:${{Redis.REDISPORT}}/2
+JWT_SECRET=<shared secret>
+PAYMENT_WEBHOOK_SECRET=<shared competition signing secret>
+ENABLE_EVAL_ENDPOINTS=true
+```
+
+The PostgreSQL URL is normalized to the psycopg driver by application settings.
+Set API-only `PORT=8000`, `LLM_API_KEY` and `LLM_MODEL=gemini-3.1-flash-lite`.
+Use real secrets in Railway variables, never in this file or Git. The evaluator
+endpoint provisions actors without login; enable it only on the dedicated
+competition environment.
+
+| Service | Start command | Pre-deploy command | Health path |
+| --- | --- | --- | --- |
+| API | python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 | alembic upgrade head | /health |
+| Worker | celery -A app.celery_app:celery_app worker --loglevel=INFO --concurrency=2 | none | none |
+| Beat | celery -A app.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule --pidfile=/tmp/celerybeat.pid | none | none |
+
+Deploy API first so migrations finish before starting Worker and Beat. Check
+`/ready` only after the worker is running. Keep one replica of each service
+initially; stop the previous Beat before starting a replacement to avoid
+overlapping schedulers. This is a single-instance deployment, not HA.
+
+To run a single synthetic order through the public endpoints from a local
+activated virtual environment:
+
+```bash
+python -m scripts.smoke_deployment https://YOUR-API.up.railway.app
+```
+
+Enter the competition payment signing secret privately when prompted. The
+script creates new actors and a synthetic order; it leaves those records in
+the competition database and never connects to storage directly. Run before
+sharing the service with evaluators, not against real orders. Check that the
+script reports live LLM use as well as delivery and public SSE updates.
+Never run the isolated Compose load simulator against this deployment.
+Public SSE clients need to reconnect after platform connection limits;
+reconnecting reads a new snapshot.
+
+Live deployment and resource capacity must be independently verified.

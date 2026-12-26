@@ -226,3 +226,7 @@ __marimo__/
 
 .DS_Store
 *.pyc
+
+
+scripts/reliability_check.py
+docs/reliability.md

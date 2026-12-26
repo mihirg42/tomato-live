@@ -28,7 +28,7 @@ LAT, LNG = 28.48, 77.18
 TOTAL = 500
 
 
-def guard():
+def guard(*, require_fresh=True):
     url = make_url(settings.database_url)
     if not (
         os.environ.get("LOAD_TEST_ONLY") == "tomato-load"
@@ -49,7 +49,7 @@ def guard():
         name, users = db.execute(
             text("SELECT current_database(), (SELECT count(*) FROM users)")
         ).one()
-        if name != "tomato_load" or users:
+        if name != "tomato_load" or (require_fresh and users):
             raise RuntimeError(
                 "Use a fresh disposable load database; never reuse development data"
             )

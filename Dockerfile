@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini .
+COPY scripts/create_user.py scripts/generate_signature.py scripts/send_payment.py ./scripts/
 
 RUN useradd --create-home appuser
 
