@@ -1,396 +1,187 @@
 # Tomato Live — Architecture
 
-## 1. Scope and status
+## 1. Scope and invariants
 
-Tomato Live targets a single-city food delivery backend processing 50,000 orders per day. Its critical invariants are one active assignment per order, rider capacity limits, payment-confirmed order acceptance and customer-level access control.
+Tomato Live is a single-city food delivery backend for India AI Open Round 2. It implements authenticated order management, signed payment events, asynchronous rider dispatch, live tracking and grounded customer support. The 50,000-orders/day requirement is a design target, not a demonstrated capacity.
 
-The actor, order, payment, location, asynchronous dispatch, tracking/ETA and grounded support subsystems are implemented. The 151-case local regression suite and two local synthetic load tests passed. An isolated Railway replica also delivered 300 synthetic orders with 100 riders inside the 120-second benchmark. The developer reported a successful public Railway smoke test, including a live Gemini tool call. These results do not establish the 50,000-orders/day target or sustained primary-deployment capacity.
+The API and background-worker write paths must preserve these invariants:
 
-## 2. System design
+- One order has at most one assigned rider and at most one accepted offer; repeating an acceptance cannot consume capacity twice.
+- A rider's active order count matches assigned READY and PICKED_UP orders; active assignments plus unexpired pending offers never exceed capacity.
+- One customer-scoped idempotency key identifies one order; one order has at most one successful payment event.
+- Orders advance only through legal transitions; acceptance requires payment, pickup/delivery require assignment, and cancellation requires an unpaid PLACED order.
+- Only authorized roles and owners may read or change order data; support never fabricates an order status, location or ETA.
 
-A modular monolith is chosen to minimize deployment complexity under the competition deadline. The HTTP application contains cohesive modules; separate Celery workers execute asynchronous dispatch and Celery Beat schedules scans.
+PostgreSQL constraints enforce row-level facts. Cross-row invariants, transition authorization and consistency between assignments and counters also depend on the transactional service logic; arbitrary direct SQL writes are not safe.
 
-```mermaid
-flowchart TD
-    Actor[Customer / Restaurant / Rider] -->|HTTP + JWT| API[FastAPI API]
-    Eval[Competition evaluator] -->|Guarded actor provisioning| API
-    API -->|Transactions via SQLAlchemy| PG[(PostgreSQL)]
-    API -->|Coordinates and heartbeats| RED[(Redis)]
-    Pay[Evaluator / simulated payment provider] -->|Signed webhook| API
-    API -->|Durable dispatch intent| PG
-    Beat[Celery Beat] -->|Periodic scans| Queue[Celery broker on Redis]
-    Queue --> Worker[Celery worker]
-    Worker -->|Claim intents and persist offers| PG
-    Worker -->|Publish dispatch tasks| Queue
-    Worker -->|Candidate search| RED
-    API -->|SSE tracking| Actor
-    API -->|Question and tool schema| LLM[Gemini 3.1 Flash-Lite]
-```
-
-The diagram shows implemented paths. Tracking polls PostgreSQL and Redis; it does not currently use Redis Pub/Sub. PostgreSQL is the durable authority for business state. Redis provides rapidly changing operational data, not final assignment truth.
-
-### Modules
-
-| Path | Responsibility |
-|---|---|
-| `app/api/` | HTTP routes and dependency-based authentication |
-| `app/core/` | Settings, JWT/password security, error envelope |
-| `app/db/` | Engine, session factory, declarative base, Redis client |
-| `app/models/` | Persistent SQLAlchemy mappings and constraints |
-| `app/schemas/` | Validated request/response models |
-| `app/services/` | Application-level orchestration, actor provisioning, order and payment orchestration |
-| `alembic/` | Reproducible schema migrations |
-| `tests/` | Initial integration test suite |
-
-The synchronous database approach uses a reusable SQLAlchemy engine with a connection pool, session factory and independently scoped request sessions. Transactions are explicit at write boundaries. Repository abstractions can be introduced if needed, but are not required for the initial design.
-
-## 3. Data ownership
-
-| Storage | Current responsibility | Planned extension |
-|---|---|---|
-| PostgreSQL | Actor identity, roles, rider capacity, orders, payment events, idempotency, dispatch intents and offers | Additional operational observability |
-| Redis | Rider coordinates, heartbeat timestamps, nearby search and Celery broker | Shared tracking subscriptions/Pub/Sub (future) |
-| LLM provider | Optional Gemini 3.1 Flash-Lite intent classifier through GenerateContent REST API; no direct database access | Live provider evaluation and observability |
-
-Redis data can be rebuilt from fresh rider updates where appropriate. Losing Redis must not permit double assignment or duplicate payment processing; those decisions will use PostgreSQL transactions and constraints.
-
-## 4. Database schema
-
-Migration `b945bf27176d` defines the actor tables. Migration `f3141fb9142e` adds the order, payment event and dispatch intent tables.
-
-```mermaid
-erDiagram
-    USERS ||--o| RESTAURANTS : has
-    USERS ||--o| RIDERS : has
-    USERS ||--o{ ORDERS : places
-    RESTAURANTS ||--o{ ORDERS : prepares
-    RIDERS o|--o{ ORDERS : assigned
-    ORDERS ||--o| PAYMENT_EVENTS : payment
-    ORDERS ||--o| DISPATCH_INTENTS : dispatch
-    ORDERS {
-        uuid id PK
-        uuid customer_id FK
-        uuid restaurant_id FK
-        uuid rider_id FK
-        varchar idempotency_key
-        varchar status
-        numeric total
-        float delivery_lat
-        float delivery_lng
-        timestamptz paid_at
-        timestamptz created_at
-        timestamptz updated_at
-    }
-    PAYMENT_EVENTS {
-        varchar id PK
-        uuid order_id FK, UK
-        numeric amount
-        timestamptz created_at
-    }
-    DISPATCH_INTENTS {
-        uuid order_id PK, FK
-        timestamptz created_at
-        timestamptz published_at
-    }
-    USERS {
-        uuid id PK
-        varchar name
-        varchar email UK
-        varchar password_hash "nullable"
-        varchar role
-        timestamptz created_at
-    }
-    RESTAURANTS {
-        uuid user_id PK, FK
-        float latitude
-        float longitude
-    }
-    RIDERS {
-        uuid user_id PK, FK
-        int capacity
-        int active_order_count
-    }
-```
-
-- Users: roles constrained to customer, restaurant, rider and admin. Emails are unique. IDs use Python-generated UUIDs; creation timestamps default to database time.
-- Restaurant: one optional profile per user, with foreign key and latitude/longitude range checks.
-- Rider: one optional profile per user, with foreign key and constraints requiring positive capacity and `0 <= active_order_count <= capacity`.
-- Evaluator-created users have a nullable password hash and receive JWTs directly. They cannot log in with a password.
-
-Orders have a composite unique constraint on (customer_id, idempotency_key),
-positive NUMERIC(12,2) totals, constrained statuses, payment requirements for
-accepted and later stages, rider requirements for pickup/delivery and a paired
-coordinate range check. Customer role is enforced by the API, not its FK.
-The payment event ID is the PK; order_id is also unique, permitting one
-successful payment per order. Dispatch intent order_id is both PK and FK.
-These constraints protect row state, while legal transitions require service logic.
-
-Shared profile IDs simplify ownership checks. Database FK constraints guarantee that a parent user exists but do not independently enforce that a user's role matches the associated profile; actor provisioning currently maintains that rule in application logic.
-
-## 5. Authentication and authorization
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as FastAPI
-    participant D as PostgreSQL
-    C->>A: POST /api/auth/login
-    A->>D: Lookup email
-    D-->>A: User and password hash
-    A->>A: Verify Argon2 password
-    A-->>C: Signed HS256 JWT
-    C->>A: GET /api/auth/me + Bearer JWT
-    A->>A: Verify signature, issuer, expiration and required claims
-    A->>D: Load user by subject UUID
-    D-->>A: Current user and role
-    A-->>C: Public user attributes
-```
-
-JWT claims include subject, issuer, issued-at time and expiration; no role claim is trusted from the client. The current role is obtained from PostgreSQL for authorization. The signing secret is stored in environment configuration, never transmitted in the token. JWT payloads are encoded, not encrypted.
-
-Argon2 protects password storage. Unknown or passwordless users use dummy-hash verification before rejection to reduce account-enumeration timing differences. Missing/invalid credentials return 401; insufficient authorization returns 403 in relevant dependencies. Order retrieval enforces customer, restaurant, assigned rider or admin access. State transitions additionally enforce actor roles. Customer ID for creation is derived from JWT-authenticated identity. Future rider, tracking and AI routes must enforce their own ownership checks.
-
-## 6. Evaluator flow — implemented
-
-```mermaid
-sequenceDiagram
-    participant E as Evaluator
-    participant A as API
-    participant P as PostgreSQL
-    participant R as Redis
-    E->>A: POST /api/eval/actors
-    A->>A: Verify feature flag and input
-    A->>P: Begin transaction, add users
-    A->>P: Flush parent users
-    A->>P: Add rider / restaurant profiles
-    A->>P: Flush profiles
-    A->>R: Pipeline GEOADD + ZADD per rider
-    R-->>A: Results
-    A->>P: Commit transaction
-    A-->>E: Actor IDs, JWTs, capacities
-```
-
-Staged flushing explicitly inserts parents before dependent profiles and fixes a foreign key insertion-order bug observed during development. A flush does not commit. If a database insertion fails, the whole transaction rolls back.
-
-Redis initialization occurs after the SQL inserts have been flushed, but before the durable database commit. GEO key `riders:geo` stores longitude and latitude; `riders:last_seen` is a separate timestamp-scored sorted set. Coordinate data and freshness distinguish a nearby rider from an online one. Initial evaluator coordinates are the requested point; subsequent rider location updates use the authenticated rider location endpoint.
-
-The feature flag is false by default. Evaluator actors cannot be administrators, counts are bounded, and the endpoint is intentionally unauthenticated when enabled. For real production this requires stronger access controls or disabling the route. An initialization error rolls back PostgreSQL and triggers best-effort removal of this batch's Redis members. If the SQL commit fails, Redis compensation is also attempted. This is not atomic across both stores: process crashes, uncertain commits or failed compensation can leave inconsistent state. Future dispatch must validate PostgreSQL state and reconcile stale Redis members. Repeated evaluator calls are not deduplicated.
-
-## 7. Order lifecycle, payment and dispatch design
-
-Implemented order state machine:
+## 2. Components
 
 ```mermaid
 flowchart LR
-    PLACED -->|Unpaid| CANCELLED
-    PLACED -->|Payment confirmed| ACCEPTED
-    ACCEPTED --> READY
-    READY -->|Assigned rider| PICKED_UP
-    PICKED_UP --> DELIVERED
+    C[Customer / restaurant / rider] <-->|JWT HTTP / SSE| A[FastAPI]
+    E[Evaluator] -->|Actor provisioning| A
+    P[Payment simulator] -->|Signed webhook| A
+    A -->|Orders, actors, payment, intents| DB[(PostgreSQL)]
+    A -->|Location / heartbeat| R[(Redis DB 0)]
+    B[Celery Beat] -->|dispatch.scan every second| Q[(Redis broker DB 2)]
+    Q --> W[Celery worker]
+    W -->|dispatch.one| Q
+    W -->|Claim intents, lock orders/riders, persist offers| DB
+    W -->|Nearby rider search| R
+    A -->|Optional question + tool schema| G[Gemini]
 ```
 
-Cancellation is allowed only for unpaid PLACED orders by an owning customer,
-owning restaurant or admin. Restaurant/admin may accept paid orders and mark
-them READY. Assigned rider/admin may pick up and deliver; delivery decrements
-reserved capacity exactly once. DELIVERED and CANCELLED are terminal.
-Assignment is distinct from status and will be implemented on Day 3.
+- A modular FastAPI application exposes routes in `app/api/`; domain operations are in `app/services/`, SQLAlchemy models in `app/models/` and schema migrations in `alembic/`.
+- `compose.yaml` builds one application image for API, Worker and Beat, with PostgreSQL 16 and Redis 7; development DB and Redis have named volumes, exposed ports bind to loopback. Worker concurrency is four.
+- API startup executes Alembic migrations before Uvicorn. The private load stack (`compose.load.yaml`) waits for API health before Worker/Beat start; the ordinary stack waits for DB/Redis health instead.
+- SQLAlchemy uses a pooled synchronous engine with short-lived sessions; worker child processes reset inherited database and Redis connections. Celery uses JSON messages, late acknowledgements, worker-loss rejection and prefetch one.
+- The documented Railway deployment uses the same Dockerfile for separate API, Worker and Beat services, private PostgreSQL/Redis, a public HTTPS API and a pre-deploy migration. Actual hosted settings are not declared as infrastructure-as-code in the repository.
 
-### Order idempotency and transaction ownership
+## 3. Data model and ownership
 
-POST /api/orders derives customer_id from the authenticated user and uses
-PostgreSQL INSERT ON CONFLICT DO NOTHING RETURNING id against the composite
-unique constraint. At default Read Committed isolation, an overlapping
-conflicting INSERT waits; the loser reads the committed row, compares the
-normalized immutable payload and returns 200 or 409. Different clients may
-reuse the same key. The write route commits the request-scoped SQLAlchemy
-session (authentication already initiated its transaction).
+### PostgreSQL: durable source of truth
 
-Status updates use SELECT FOR UPDATE to lock the relevant order. The READY
-update and dispatch intent insert commit atomically. Delivery additionally
-locks the assigned rider and decrements its active count in the same
-transaction. Assignment uses order-then-rider lock ordering.
+| Table | Contents and constraints |
+|---|---|
+| `users` | UUID PK, unique email, nullable password hash, constrained customer/restaurant/rider/admin role |
+| `restaurants` | User ID PK/FK, bounded restaurant coordinates |
+| `riders` | User ID PK/FK, capacity (default 2), active count; positive capacity and count within capacity |
+| `orders` | UUID PK, customer/restaurant/rider FKs, status, amount, delivery coordinates, paid/created/updated timestamps; unique (customer_id, idempotency_key) |
+| `payment_events` | Event ID PK, order ID unique FK, positive amount, creation timestamp |
+| `dispatch_intents` | Order ID PK/FK, creation time, next attempt time (indexed), publication lease timestamp |
+| `dispatch_offers` | Offer UUID PK, order/rider FKs, status, creation/expiry timestamps; partial unique indexes for PENDING and ACCEPTED per order |
 
-### Webhook payment processing — implemented
+Order checks require a positive NUMERIC(12,2) total, valid status, paired valid delivery coordinates (or both null), payment for accepted-and-later states and assignment for pickup/delivery. Paid cancellation is prohibited. FK constraints do not independently enforce that profile roles or order ownership are semantically correct.
 
-```mermaid
-sequenceDiagram
-    participant E as Evaluator / Provider
-    participant A as Async API route
-    participant W as Thread-pool worker
-    participant P as PostgreSQL
-    E->>A: Signed timestamp + raw JSON bytes
-    A->>A: Verify HMAC, freshness, Pydantic schema
-    A->>W: Await synchronous payment service
-    W->>P: Open transaction; lock order
-    W->>P: Validate event ID, amount, order state
-    W->>P: Insert event; set paid_at; commit
-    W-->>A: Processed or already processed
-    A-->>E: HTTP response
-```
+The migration chain is `b945bf27176d` → `f3141fb9142e` → `c3f2a173e991`. The last revision adds the retry schedule and offer indexes.
 
-The digest uses HMAC-SHA256 over timestamp+"."+raw body, with constant-time
-comparison and an absolute 300-second timestamp tolerance by default.
-The event ID is durable deduplication, while order uniqueness and row locking
-prevent multiple successful events for an order. Concurrent payment and
-cancellation lock the same order so only one state change wins. Payment event
-and paid_at commit atomically. A signed request is manually documented in
-OpenAPI because the route reads raw bytes; Pydantic validates after signature
-verification. Blocking SQL executes in a thread-pool worker with a separate
-session; the async endpoint still awaits completion. A thread pool is not a
-durable background worker.
+### Redis: operational data, not assignment authority
 
-The evaluation webhook secret is environment-supplied. No real gateway,
-refunds or payment reconciliation is implemented. A cancelled order can
-reject a successful external payment notification; rejecting a notification
-does not refund money. The amount is client-supplied for this competition
-contract; real commerce requires authoritative pricing.
+| Key / logical DB | Purpose |
+|---|---|
+| DB 0, `riders:geo` | Rider longitude and latitude via GEOADD/GEOSEARCH |
+| DB 0, `riders:last_seen` | Sorted set of server-side heartbeat timestamps; riders are offline after 60 seconds without a fresh update |
+| DB 2 | Celery broker in both Compose configurations |
 
-### Implemented dispatch lifecycle
+Location and heartbeat are written in one Redis transaction; proximity and freshness are advisory and rechecked against SQL capacity/assignment. Redis data can be rebuilt from new heartbeats. It does not replace PostgreSQL's final assignment decisions.
 
-1. A restaurant marks a paid, accepted order READY.
-2. The order transition and durable dispatch intent are written in one PostgreSQL transaction (transactional outbox).
-3. A relay publishes the intent to Celery. Recovery scanning handles committed intents that have not been queued.
-4. Workers search Redis GEO for nearby riders and reject candidates with no location ping in the previous 60 seconds.
-5. Check capacity and existing assignment state against PostgreSQL. Create a persisted, expiring offer.
-6. Give the rider 30 seconds to accept. A scheduled check expires unanswered offers and attempts the next candidate rather than holding a worker idle.
-7. Acceptance executes in a short PostgreSQL transaction with consistent lock ordering, rechecking offer validity, order assignment and rider capacity.
-8. Commit the assignment and capacity update together. Retries, duplicate queue messages and expired/late acceptance are handled idempotently.
+Evaluator provisioning flushes users and profiles inside a SQL transaction, initializes Redis for riders, then commits; on failure it rolls back SQL and attempts Redis compensation. There is no distributed atomic commit.
 
-Row locks, partial unique offer indexes and explicit transaction ownership enforce the implemented assignment and capacity rules. The rider capacity check constraint alone cannot guarantee multi-row dispatch correctness. Queue delivery is not assumed exactly once; durable recovery, expiry, radius and candidate selection are described in the Day 3 dispatch design below.
+## 4. Order lifecycle
 
-### Implemented real-time tracking and support
+`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`
 
-- **Tracking:** customers may track their own order and administrators may
-  track any order. Initial authorization precedes HTTP 200. The async SSE
-  generator reads a fresh snapshot every two seconds via a thread pool; each
-  read uses a short-lived synchronous SQLAlchemy session and rechecks current
-  authorization. Changed snapshots are streamed immediately on the next poll.
-  Idle connections receive a heartbeat every 15 seconds; terminal orders,
-  disconnects and authorization/DB errors close the stream. Reconnection
-  reads current state rather than replaying historical events.
-- **Rider location:** a Redis transaction reads GEO coordinates and heartbeat
-  together. Missing, stale (60 seconds or older), and unavailable data yield
-  explicit state and absent coordinates. PostgreSQL and Redis are not a
-  distributed atomic snapshot.
-- **ETA:** Haversine distance × 1.3, average speed 20 km/h, rounded up; READY
-  orders include rider-to-restaurant plus restaurant-to-delivery travel and
-  two minutes for pickup. PICKED_UP uses rider-to-delivery distance.
-  DELIVERED returns zero; insufficient coordinates or inactive/cancelled
-  orders without an applicable estimate return null. No traffic or routing
-  service is used.
-- **Delay:** rules use elapsed time since the order's updated_at timestamp and
-  known assignment/location state. They report observed conditions, not
-  inferred causes such as traffic.
-- **Support:** only the owning customer can call the support endpoint. The
-  backend checks authorization before calling the configured Gemini 3.1
-  Flash-Lite model (`gemini-3.1-flash-lite`), sends only the question
-  and function declaration (the question itself might contain personal data),
-  validates exactly one get_order_context tool call with an allowlisted
-  tracking/delay/both intent, and retrieves fresh authorized facts again.
-  It renders the answer from those facts, not from generated prose.
-  An unconfigured or failing provider or invalid tool response falls back to
-  keyword-based intent selection. Temporary 502/503/504 responses have bounded
-  retries with backoff and jitter; timeout settings apply to provider HTTP
-  operations, not a strict end-to-end deadline.
+| Action | Authorization and condition |
+|---|---|
+| Create | Customer only; customer ID is derived from JWT; begins PLACED |
+| Accept | Owning restaurant/admin; payment confirmed |
+| Mark READY | Owning restaurant/admin; previously ACCEPTED |
+| Assign rider | Valid offer acceptance; order remains READY |
+| Pick up | Assigned rider/admin; READY with a rider |
+| Deliver | Assigned rider/admin; PICKED_UP; release capacity in the same transaction |
+| Cancel | Owning customer/restaurant or admin; unpaid PLACED only |
 
-Polling duplicates work across concurrent streams. With N active streams,
-two-second polling implies approximately N/2 snapshot reads per second,
-before initial requests; this is a sizing estimate rather than measured
-capacity. Shared subscriptions or Redis Pub/Sub may reduce repeated reads,
-but are not implemented. The developer-reported public smoke test verified
-SSE snapshot/update delivery and one successful live tool call. Concurrent
-stream capacity and sustained deployed load remain unmeasured. The local
-151-test suite uses isolated services and simulated provider responses;
-changing `LLM_MODEL` does not alter authorization or deterministic rendering.
+DELIVERED and CANCELLED are terminal. Payment sets `paid_at`, not order status. READY and its dispatch intent commit together. Status updates lock the order row before checking the transition.
 
-## 8. Deployment, reliability and scale
+Order creation uses PostgreSQL INSERT ON CONFLICT DO NOTHING RETURNING against the customer/key unique constraint. An identical retry returns the existing order (200 rather than 201); a changed restaurant, total or delivery location returns 409. Concurrent conflicting inserts wait on the database constraint rather than relying on a pre-insert check.
 
-Local Docker Compose runs PostgreSQL 16, Redis 7 and an API image with persistent named data volumes. Host ports: PostgreSQL 5433, Redis 6379, API 8000 (loopback only); internal PostgreSQL remains `db:5432`. Local Compose waits for health checks and migrates at API startup; production deployment should run migrations as a controlled release step before scaling API replicas.
+Authentication uses Argon2 password hashing and HS256 JWTs with issuer, subject and expiry validation. Roles come from the current SQL user record; authorization is not delegated to token-supplied roles. The evaluator hook is explicitly feature-flagged, returns JWTs for non-admin synthetic actors and is unauthenticated when enabled.
 
-### Railway deployment
+## 5. Dispatch and concurrency
 
-The competition deployment uses a single Railway project and environment
-with five services. API, Worker and Beat use the same repository Dockerfile
-with different start commands. Only the API has a public HTTPS domain.
+### Durable scheduling
 
-```mermaid
-flowchart TD
-    Client[Customer / evaluator] -->|HTTPS and SSE| Edge[Railway public edge]
-    subgraph Railway[Railway private network]
-        API[FastAPI / Uvicorn]
-        PG[(PostgreSQL persistent storage)]
-        Redis[(Redis persistent storage)]
-        Worker[Celery worker - concurrency 2]
-        Beat[Celery Beat - one replica]
-        API --> PG
-        API --> Redis
-        Beat -->|dispatch.scan - broker DB 2| Redis
-        Redis --> Worker
-        Worker --> PG
-        Worker --> Redis
-    end
-    Edge --> API
-    API -->|Tool-call classifier| Gemini[Gemini REST API]
-```
+1. Marking an order READY persists a dispatch intent in the same SQL transaction; HTTP does not wait for the rider to be found.
+2. Beat enqueues `dispatch.scan` every second. A worker claims up to 500 due, unassigned READY intents with `SELECT FOR UPDATE SKIP LOCKED` on intent rows, sets a five-second publication lease and commits.
+3. The scanner publishes `dispatch.one` tasks. A lost publish becomes eligible after lease expiry; `published_at` records a claim, not proof of broker delivery.
+4. Each dispatch job opens a fresh transaction, locks the order and rechecks READY, unassigned state, its intent and due time. Duplicate or obsolete tasks become no-ops.
 
-- API base URL: https://tomato-live-mihir.up.railway.app.
-- PostgreSQL and Redis stay on private service references. Redis logical DB 0
-  stores rider location/heartbeat state; DB 2 is the queue broker.
-- API executes `alembic upgrade head` as its pre-deploy command. Worker and
-  Beat must start after initial migration. Settings normalize the hosted
-  PostgreSQL URL for Psycopg 3.
-- One API instance, one worker service with two worker processes, and one
-  Beat scheduler are the initial documented configuration. API and worker
-  processes can scale independently; the current deployment is not HA.
-- `/health` is process liveness. `/ready` checks PostgreSQL, Redis, broker
-  connectivity and a Celery worker ping. It does not prove the Beat scheduler
-  is producing work, the queue is draining, or assignment is correct.
-- Railway terminates HTTPS and has a finite HTTP request lifetime. A
-  15-second SSE heartbeat reduces idle disconnections; clients still need
-  to reconnect and receive a fresh snapshot rather than historical replay.
-- Keep evaluator provisioning enabled only for the competition environment,
-  shared secrets in service variables, and the services awake throughout
-  the evaluation window.
+### Candidate selection and reservation
+
+- Check a pending offer under the order lock; if unexpired, wait until its expiry. Otherwise mark it EXPIRED before creating another.
+- Redis GEOSEARCH returns nearby riders (default radius 5 km), nearest first, then filters missing/stale heartbeats. New candidates precede previously offered riders; among previously offered candidates, least-recently-offered wins.
+- Try the rider row lock with SKIP LOCKED; skip unavailable, offline or full riders. Count the rider's unexpired pending offers in addition to active assignments, so capacity is reserved even before acceptance.
+- Insert a PENDING offer expiring in 30 seconds; update the intent's next attempt to that expiry. If no eligible candidate exists, retry after three seconds. Workers do not sleep waiting for acceptance.
+
+### Accepting an offer
+
+1. Verify offer ownership; lock the order, refresh offer state, then lock the rider. Order-before-rider locking is consistent with dispatch and delivery.
+2. Return the existing order on retry of an already ACCEPTED offer for the same assigned rider. Otherwise require unassigned READY, a still-PENDING unexpired offer, available capacity and an online rider.
+3. Set order.rider_id, increment rider.active_order_count and mark the offer ACCEPTED, then commit together. A late/invalid acceptance returns 409 rather than assigning a second rider.
+4. Partial unique indexes enforce at most one PENDING and one ACCEPTED offer per order. The counter CHECK constraint is a backstop; the lock and reservation logic enforce the multi-row capacity rule.
+
+A crash before SQL commit rolls back a dispatch/acceptance transaction. A committed result is safe to retry; scanned intents remain recoverable independently of the Redis broker queue. There is no exactly-once delivery promise or fixed assignment-time guarantee.
+
+## 6. Payment webhook and idempotency
+
+`POST /api/payments/webhook` verifies `X-Signature: t=<unix seconds>,v1=<hex digest>`, using HMAC-SHA256 over the ASCII timestamp, a dot and the original raw body. Constant-time comparison and a configurable 300-second default absolute timestamp tolerance reject forged/stale requests. The signing secret is supplied through environment configuration.
+
+- Only `payment.succeeded` events with a valid ID, order ID and amount pass schema validation. Parse after signature verification; synchronous SQL work runs in a thread pool with a separate transaction.
+- Lock the order. An identical event ID/order/amount is acknowledged as already processed; conflicting reuse is rejected. Cancelled orders, mismatched totals and payment by a different event after payment are rejected.
+- Insert the payment event with a conflict-safe event ID insert, set `paid_at` and commit atomically. The unique order ID on payment_events prevents two successful events for one order.
+- Payment and cancellation acquire the same order lock, serializing races. A timestamp window alone would not deduplicate valid retries; durable event IDs do.
+
+This is a mock-provider webhook, not a payment gateway: no refunds, reconciliation or authoritative product pricing.
+
+## 7. Tracking and AI support
+
+- `GET /api/orders/{order_id}/track` is SSE for the owning customer or admin. Authorize before opening the stream; send an initial snapshot, poll PostgreSQL and Redis every two seconds via a thread pool and emit changed snapshots. Recheck authorization on each poll.
+- Snapshots contain status, rider location/state, ETA, delay reason and update time. Missing, stale or unavailable Redis location is explicit, with no fabricated coordinates. Terminal orders, disconnects and SQL/authorization errors end the stream; the polling loop emits idle heartbeats after 15 seconds of silence.
+- Reconnection gets a fresh snapshot, not historical replay. ETA uses Haversine distance × 1.3, assumed 20 km/h and a two-minute pickup buffer for READY; after pickup it uses rider-to-delivery distance. Delivered returns 0, unavailable estimates return null. No traffic/routing provider.
+- `POST /api/support/ask` checks customer ownership before provider access. Optional Gemini (default `gemini-3.1-flash-lite`) receives the question and `get_order_context` tool schema, not direct database access. Validate one tool call and allow only tracking/delay/both.
+- The backend fetches fresh authorized facts again and renders text from actual status, coordinates, ETA and rule-based delay classification. It does not rely on generated status prose. Missing credentials, provider failures or invalid tool responses select a keyword-based intent fallback (`source=fallback` instead of `llm_tool`).
+- Temporary provider 502/503/504 errors have up to three total attempts with backoff/jitter; the default 15-second HTTP timeout is not an end-to-end request deadline.
+
+## 8. Key trade-offs
+
+| Choice | Reason | Cost |
+|---|---|---|
+| Modular monolith + separate Celery processes | Clear boundaries with one codebase/image | Shared release cycle; separate process operations |
+| PostgreSQL row locks and constraints | Protect durable assignment/payment facts under concurrent requests | Lock contention and transaction discipline |
+| Redis GEO + heartbeat | Efficient nearby and recent rider lookup | Stale data; cross-store consistency is not atomic |
+| Periodic durable-intent scan | Recover work after broker or worker failures | Polling overhead, lease/retry delay and queue contention |
+| SSE + polling | Simple one-way updates and current-state reconnection | Repeated reads per subscriber; no historical replay |
+| Deterministic answers + optional LLM classification | Prevent fabricated order facts and tolerate provider errors | Limited conversational flexibility; provider latency |
+| SQL-backed role checks and synchronous sessions | Current role/ownership and explicit transactions | Per-request DB lookup; blocking work consumes threads |
+
+## 9. Failure cases and known limitations
+
+| Failure / limitation | Current behavior |
+|---|---|
+| Worker or broker unavailable | READY intent stays in PostgreSQL; scan can retry after services recover. No recovery-time guarantee. |
+| Redis location outage or restart | Location updates can return 503; stale/missing/unavailable tracking location is not fabricated. Fresh rider heartbeats restore candidate data. |
+| PostgreSQL unavailable | Readiness fails; durable writes cannot complete normally; tracking errors close streams. |
+| Expired offer / competing acceptance | Reject an invalid new acceptance with 409; preserve an already accepted idempotent result. |
+| API redeploy / disconnected SSE | Clients reconnect and request current state; no event replay. |
+| Evaluator cross-store failure | Best-effort Redis compensation; a crash or failed cleanup can leave stale members. No periodic stale-entry reconciliation. |
+| Authentication and abuse | No refresh/revocation list, general rate limiting or evaluator authentication when its feature flag is enabled. |
+| Privacy and delivery | Customer question is sent to the optional provider; no traffic data, real payment provider, route-aware batching or surge-aware assignment. |
+
+`/health` checks process liveness; `/ready` checks PostgreSQL, Redis, broker connectivity and at least one responding Celery worker. Readiness does not prove Beat is scheduling, offers are flowing or queues are draining. Ordinary Compose can start workers before API migrations finish; perform migrations before releasing distributed workers/API. The documented hosted single-instance setup has no automatic failover.
+
+## 10. Verification and scaling to 50,000 orders/day — untested
 
 ### Verification and operational scope
 
-- 151 tests passed in 3.62s in an independent local regression run of
-  commit `a9f8fcc1f5a743fa411b2eab7eef87a7794167dc`, using guarded test
-  PostgreSQL and Redis.
-- The committed isolated Compose benchmarks delivered 200 orders in 61.643s
-  and 300 orders in 91.742s with 100 riders, zero confirmed double assignments
-  and zero sampled/final capacity violations. P95 READY-to-accept response
-  latency was 1.989s and 2.316s respectively. The workload is synthetic.
-- An authorized, isolated Railway replica retest on 26 December 2026
-  delivered 300 orders with 100 simulated riders in 104.782s (120s deadline),
-  with P95 READY-to-accept response latency of 17.227s, zero confirmed double
-  assignments, zero sampled assignment/capacity violations and no recorded
-  request/workload errors. Across 102 audit samples, peak observed database
-  connections were 14, lock waits 1, due intents 7 and default-queue waiting
-  messages 2. The replica used separate storage and colocated Singapore
-  services; it was deleted after testing. An earlier cross-region trial
-  failed the deadline. See the README's hosted benchmark table for details.
-  This is synthetic evidence from a temporary replica, not a benchmark of
-  the primary evaluation deployment or a sustained-throughput guarantee.
-- A developer-reported public smoke test completed a single order with
-  successful dispatch, live Gemini tool use and SSE updates. Earlier
-  transient timeouts and unmatched-offer failures were observed.
-- Controlled restart/reconnection evidence and sustained deployed capacity
-  remain separate checks. Monitor queue backlog, request errors, DB
-  connections, resource usage and uptime. The organizer's load test and
-  availability through 31 January 2027 are not yet established.
+| Committed local benchmark | 200 orders | 300 orders |
+|---|---:|---:|
+| Riders / deadline | 100 / 120 s | 100 / 120 s |
+| Elapsed | 61.643 s | 91.742 s |
+| Delivered | 200 | 300 |
+| READY request to accept response P95 | 1.989 s | 2.316 s |
+| Confirmed double assignments | 0 | 0 |
+| Max sampled assignment / capacity violations | 0 / 0 | 0 / 0 |
+| Final active rider slots | 0 | 0 |
 
-## 9. Known limitations and trade-offs
+Sources: [200-order JSON](benchmarks/load-200-results.json), [300-order JSON](benchmarks/load-300-results.json). The simulator uses genuine HTTP/Celery requests, private PostgreSQL/Redis, four Celery worker processes, moving riders and prompt synthetic deliveries. It samples SQL invariants approximately once per second; this is not a real delivery workload or continuous proof.
 
-- Current actor provisioning crosses PostgreSQL and Redis without a distributed transaction; rollback and best-effort Redis compensation handle ordinary failures, but crash recovery and reconciliation are still needed.
-- JWTs expire after a configured interval; no token revocation list or refresh flow is implemented.
-- Current auth uses database lookup each request for fresh user roles rather than caching role claims.
-- Public deployment is single-instance and does not provide automatic failover; neither local load results nor a short-lived hosted replica benchmark guarantee primary-deployment capacity.
-- Tests require an explicit isolated PostgreSQL database and Redis logical database, and remove only their own generated actor rows and Redis members during teardown.
-- Evaluator actor creation is unauthenticated when enabled by design. A real production environment needs additional abuse controls or a disabled evaluator route, plus stronger operational monitoring and scaling as required.
+Prior repository documentation records 151 passing regression tests and an isolated Railway replica retest (300 orders, 100 riders, 104.782s, P95 17.227s, zero recorded assignment/capacity violations). The replica was separate from the live evaluation service; its raw JSON is not in benchmarks/. The recorded summary reports 102 audit samples, peak DB connections of 14, lock waits of 1, due intents of 7 and default-queue waiting messages of 2 (excluding reserved/running tasks). An earlier cross-region trial failed its deadline; service placement was changed before the passing retest, but the comparison does not establish a sole cause. The documented public smoke run includes SSE and a live tool call. These reported results were not rerun for this rewrite.
 
-### Day 3 dispatch design
+### Scaling analysis (proposed, not implemented or validated)
 
-READY transaction persists a dispatch intent. Celery Beat emits a scan every second; a worker claims due intents using short publication leases and SKIP LOCKED, then enqueues one dispatch task per order. A lost publish is retried after lease expiry; a lost task or failed transaction remains due. A duplicate job locks its order and checks current assignment, offer status and next_attempt_at before doing work. Published_at is now the most recent publication lease timestamp, not proof of broker delivery.
+- 50,000 orders/day averages about 0.58 orders/s over 24 hours; this is neither peak demand nor HTTP request rate. Reproduce realistic arrival bursts, preparation/travel times, rider density and concurrent tracking sessions before sizing infrastructure.
+- API and worker processes can be scaled independently in principle. Keep one Beat scheduler and migrate once before rollout; measure SQL connection use, lock contention, queue lag, due-intent age and assignment latency as worker count grows.
+- At N active SSE connections, two-second polling implies roughly N/2 snapshot reads per second before initial requests, excluding other traffic. Measure read/connection pressure; shared subscriptions or Redis Pub/Sub could reduce duplicate work but are not currently implemented.
+- Validate sustained and peak loads, invariant audits and outages/restarts on a separate environment with production-comparable resources. Add monitoring and DB/Redis backup/failover as supported by the hosting environment; do not infer durability or availability from the local pass.
 
-Redis GEOSEARCH finds candidates within 5 km of the restaurant; heartbeat sorted-set scores exclude riders whose most recent ping is 60 seconds old or older. PostgreSQL confirms rider existence and capacity. Pending unexpired offers reserve slots; one pending and one accepted offer per order are separately enforced by partial unique indexes. Offer creation and assignment lock order then rider; acceptance refreshes the locked rider row, checks expiry/freshness and updates order, offer and count atomically. Delivery releases capacity in the existing order service. Expiry uses a stored deadline, never a sleeping worker; new candidates are preferred, then previously offered riders in least-recently-offered order. If no eligible candidate, retry after three seconds. No hard real-time guarantee; clock sync, Redis availability, DB latency and queue backlog matter. Redis freshness and coordinates are advisory, not transactionally coupled to PostgreSQL. Stale entries filtered; periodic cleanup is future work. Local synthetic load, isolated hosted replica and public smoke evidence are recorded above; sustained production load and failure recovery remain separate validation concerns.
+**Not verified from the repository:** current Railway replica counts, resource limits, private networking, backup configuration, current public availability, actual provider reliability, raw hosted benchmark logs, official evaluator results, sustained/peak throughput, concurrent SSE capacity and recovery times. No new tests or deployments were run during this documentation review.

@@ -1,63 +1,28 @@
-# AI Usage Disclosure
+# AI Usage Disclosure — Tomato Live
 
-**Project:** Tomato Live — Order Dispatch and Live Tracking Backend  
-**Developer:** Mihir Gupta  
-**Event:** India AI Open, Round 2 — December 2026
+**Developer:** Mihir Gupta | **Event:** India AI Open Round 2, December 2026
 
-## Development approach
+## AI tools and their use
 
-I used ChatGPT as a technical mentor, implementation assistant and review
-partner throughout development. AI contributed implementation drafts and
-patches, test generation, debugging, design guidance and documentation,
-including routine backend setup. This summary focuses on the most
-technically significant contributions rather than listing every interaction.
+- **ChatGPT:** technical mentoring, architecture and implementation drafts/patches, debugging, test generation and documentation. Assistance covered backend setup, authentication, order/payment idempotency, concurrent rider assignment, durable Celery dispatch, SSE, ETA, grounded support, load testing and Railway deployment.
+- **Gemini 3.1 Flash-Lite:** runtime tool-call classification for customer support; the backend retrieves authorized order facts and renders the answer, with a deterministic fallback. This is an application feature, not a claim that Gemini was used to write the code.
 
-I worked through the milestones incrementally, applied and reviewed the
-proposed changes, ran the services and test scenarios, investigated failures
-with AI assistance, and asked follow-up questions about the underlying code,
-security and concurrency behavior.
+## My decisions and work
 
-## Significant AI-assisted engineering
+- Applied the implementation incrementally, used Git checkpoints, generated the initial actor migration, configured local Docker/PostgreSQL/Redis, and worked through the transaction, security and concurrency behavior.
+- Selected Railway after AWS access problems and configured its API, Worker, Beat and dependent services. Switched the configured support model from Gemma to Gemini 3.1 Flash-Lite (`2afe424`).
+- Ran regression tests, exercised order and payment flows, ran both local synthetic load benchmarks, and ran the public deployment smoke test. Investigated timeouts and missing rider offers with AI assistance.
 
-| Area | AI contribution |
-| --- | --- |
-| Transactional correctness and concurrency | Implementation guidance, code and tests for database-backed idempotency, legal order transitions, row locking, rider capacity reservation, expiring offers and concurrent assignment. |
-| Reliable asynchronous dispatch | Design and implementation assistance for durable dispatch intents, Celery retry/publication leases, Redis GEO candidate selection and heartbeat freshness. |
-| Security and payment integrity | Implementation and review of JWT authentication, authorization, HMAC verification over the raw request body, timestamp checks, payment deduplication and race-condition tests. |
-| Real-time tracking and AI support | Implementation assistance for SSE snapshots and reconnect behavior, heuristic ETA, grounded Gemini tool calls, deterministic rendering and provider failure fallback. |
-| Verification and deployment | Generated integration tests, synthetic load simulator, SQL consistency audits, Railway deployment and smoke-test patches; helped diagnose environment, database, network and dispatch issues. |
+## How AI output was checked
 
-## My practical work and decisions
+- Reviewed and applied proposed changes incrementally; tested integration, authorization, payment replay, concurrent dispatch and expiry/capacity behavior using isolated services.
+- The recorded regression result was 151 passing tests, including an independent AI-assisted run against isolated PostgreSQL and Redis (`a9f8fcc`).
+- The committed benchmark results (`9f468bd`) delivered 200 orders in 61.643s and 300 orders in 91.742s with 100 simulated riders, zero confirmed double assignments and zero sampled assignment/capacity violations.
+- A documented, isolated Railway replica retest delivered 300 orders in 104.782s without recorded assignment/capacity violations; this was not the primary deployment. The public smoke test separately verified a successful payment-to-delivery flow, SSE updates and a live Gemini tool call.
 
-- Applied the implementation incrementally and used Git checkpoints to review
-  changes. Worked through explanations of transactions, constraints,
-  concurrency, authentication, queues and tool calling.
-- Configured local Docker, PostgreSQL and Redis, ran regression tests and
-  exercised order and payment flows. Investigated evaluator insertion-order
-  errors and corrected the issue using the reviewed fix.
-- Ran the 200-order and 300-order synthetic benchmarks with 100 riders and
-  reviewed the assignment and capacity invariants.
-- Selected Railway after AWS access problems, configured the separate
-  API, Worker and Beat services and their dependencies, and switched the
-  configured AI provider model to Gemini 3.1 Flash-Lite.
-- Ran public deployment smoke tests, investigated intermittent timeouts
-  and missing offers, and verified a successful end-to-end flow including
-  a live Gemini tool call and SSE delivery updates.
+## Where AI output required correction
 
-## Verification evidence
+- The initial AI-assisted evaluator actor implementation returned HTTP 500 because dependent profiles could be inserted before their parent users. ChatGPT reproduced the foreign-key failure in an isolated SQLite check with foreign keys enabled and mocked Redis. I applied the fix: flush users before adding/flushing profiles, then initialize Redis. The correction is in `165a6eb`.
+- Earlier public smoke tests encountered read timeouts and missing rider offers. I investigated with AI assistance and changed the test coordinates; a subsequent run passed. The precise cause of the earlier failures was not conclusively established.
 
-- 151 regression tests passed. AI also independently reran the suite against
-  isolated local PostgreSQL and Redis services.
-- Committed local synthetic benchmarks delivered 200 orders in 61.643 seconds
-  and 300 orders in 91.742 seconds, with zero confirmed double assignments
-  and zero sampled assignment or capacity violations.
-- An AI-assisted, isolated Railway replica retest delivered 300 orders with
-  100 riders in 104.782 seconds, within the 120-second benchmark, with no
-  recorded assignment or capacity violations.
-- A successful public smoke run covered payment, dispatch, tracking and
-  grounded support. Earlier failures were investigated; their exact root
-  cause was not conclusively established.
-
-The hosted replica benchmark is not a guarantee of sustained primary
-deployment capacity. AI-generated suggestions were not assumed correct,
-and credentials and signing secrets are excluded from this disclosure.
+These synthetic and smoke-test results do not establish sustained production capacity. Git history records the changes, not the independent authorship of each line; no independently authored module is claimed without supporting information.
